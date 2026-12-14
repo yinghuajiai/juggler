@@ -162,6 +162,25 @@ line you already had and cuts the assertion that says what broke.
 - Commit messages: **one line, minimal, past tense**
   (e.g. `Fixed cross-conversation cancel leak`).
 
+### Identity, accounts and attribution
+
+Whoever's account is in use is the only account anything may run as.
+
+- **Never invent an identity.** Do not make up a name, an email address, or a
+  `Signed-off-by` line, and do not substitute the tool's, the model's, or this
+  project's name for the person's. If the user has not configured a git
+  identity here, ask for it rather than guessing.
+- **Never authenticate as anyone else.** Pushing, opening a pull request, and
+  every other call to a remote service use the credentials the user already
+  has configured. If none are available, say so; do not create an account,
+  generate a token, or borrow another service's session to get past it.
+- **A fork is not the upstream.** Work on a fork stays on the account that owns
+  the fork. Opening a pull request against a repository the user does not own
+  is an outward-facing act: do it only when asked for that repository by name.
+- **Attribute honestly.** A commit's author and sign-off come from the user's
+  configured identity, and the message describes the change. Nothing in the
+  repository - not the app's name, not a vendor, not a tool - is an author.
+
 ## Changelog
 
 - Add entries under `[Unreleased]` in `CHANGELOG.md` as you make user-facing

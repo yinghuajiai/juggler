@@ -17,7 +17,7 @@
 import { assert } from '../utilities/test-helpers.js';
 import Conversation from '../../js/model/conversation.js';
 import slashCommandHandler from '../../js/services/slash-command-handler.js';
-import { registerUiPort, uiPort } from '../../js/services/ui-port.js';
+import { confirmConversationCopy, confirmCopyWhileRunning, registerUiPort, uiPort } from '../../js/services/ui-port.js';
 import { registerSettingsOpener } from '../../js/services/settings-launcher.js';
 import { getAppSession, provideAppSession } from '../../js/utils/app-session.js';
 
@@ -115,6 +115,40 @@ export async function runTests() {
     assert(!!port, 'no port is registered once modal-dialog has loaded');
     for (const kind of ['alert', 'confirm', 'prompt', 'choice', 'notice']) {
       assert(typeof (/** @type {any} */ (port))[kind] === 'function', `the port has no ${kind}`);
+    }
+  });
+
+  await run('copying a conversation asks first, and a dismissed dialog copies nothing', async () => {
+    const { port, calls } = recordingPort({ confirm: false });
+    const restorePort = registerUiPort(port);
+    try {
+      const answer = await confirmConversationCopy('Duplicate this conversation?', 'It copies the whole thing.', 'Duplicate');
+      assert(answer === false, 'a declined dialog still allowed the copy');
+      assert(calls.length === 1 && calls[0].kind === 'confirm', 'the copy question was not asked through the port');
+      assert(calls[0].args[1] === 'Duplicate this conversation?', 'the question lost its title');
+    } finally {
+      restorePort();
+    }
+  });
+
+  await run('a running conversation asks before it is copied, and a page with no dialog proceeds', async () => {
+    const { port, calls } = recordingPort({ confirm: true });
+    const restorePort = registerUiPort(port);
+    try {
+      assert(await confirmCopyWhileRunning(true), 'a confirmed copy was refused');
+      assert(calls.length === 1 && calls[0].kind === 'confirm', 'copying a running conversation was not asked about');
+      assert(await confirmCopyWhileRunning(false), 'an idle conversation should not be asked about');
+      assert(calls.length === 1, 'an idle conversation was asked about anyway');
+    } finally {
+      restorePort();
+    }
+    // No presenter: the action is what was asked for, so it goes ahead.
+    const restoreNone = registerUiPort(null);
+    try {
+      assert(await confirmConversationCopy('T', 'B', 'C'), 'a page with no presenter refused the copy');
+      assert(await confirmCopyWhileRunning(true), 'a page with no presenter refused a running copy');
+    } finally {
+      restoreNone();
     }
   });
 

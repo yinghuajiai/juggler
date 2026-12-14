@@ -24,6 +24,8 @@
  * @module services/ui-port
  */
 
+import { t } from '../../sdk/lib/i18n.js';
+
 /**
  * @typedef {object} ConfirmOptions
  * @property {string} [confirmText] - Confirm button label
@@ -42,6 +44,56 @@
 
 /** @type {UiPort|null} */
 let port = null;
+
+/**
+ * Ask, the one way, before an action that copies a whole conversation.
+ *
+ * Forking from a message and duplicating both clone the entire document first
+ * and cut or keep it afterwards, so both cost a full copy on a slow disk — a
+ * stray click once started a copy of a 285 MB conversation that could not be
+ * cancelled. Anchored copy says what will happen; the source is not touched
+ * either way.
+ *
+ * A page with no presenter (the engine realm, a headless test) proceeds: there
+ * is nobody to ask, and the action is what was asked for.
+ * @param {string} title - The question
+ * @param {string} body - What the action will do
+ * @param {string} confirmText - The confirm button's label
+ * @returns {Promise<boolean>} True when it may go ahead
+ */
+export async function confirmConversationCopy(title, body, confirmText) {
+  const presenters = uiPort();
+  if (!presenters) {
+    return true;
+  }
+  return !!(await presenters.confirm(body, title, { confirmText, cancelText: t('Cancel') }));
+}
+
+/**
+ * Copying a conversation that is still running.
+ *
+ * The server snapshots the live document, so a copy made mid-turn is a copy of
+ * a half-written answer. A fork or a handoff already refuses or asks in this
+ * case; a plain duplicate used to go ahead silently. The copy is the user's
+ * call, so this asks rather than refuses, and a page with no presenter cannot
+ * be asked and proceeds (the same rule as {@link confirmConversationCopy}).
+ * @param {boolean} running - Whether the source has a turn in flight
+ * @returns {Promise<boolean>} True when it may go ahead
+ */
+export async function confirmCopyWhileRunning(running) {
+  if (!running) {
+    return true;
+  }
+  const presenters = uiPort();
+  if (!presenters) {
+    return true;
+  }
+  return !!(await presenters.confirm(
+    t('This conversation is still working. The copy will hold the turn as far as it has got, not its answer.'),
+    t('Copy a conversation that is still running?'),
+    { confirmText: t('Copy anyway'), cancelText: t('Cancel') }
+  ));
+}
 
 /**
  * Register the presenters that actually show the dialogs.

@@ -52,6 +52,7 @@ import { copyToClipboard } from '../../sdk/lib/clipboard.js';
 import { conversationToMarkdown } from '../utils/conversation-markdown.js';
 import { exportConversation } from './conversation-export-dialog.js';
 import { t, markForTranslation } from '../../sdk/lib/i18n.js';
+import { confirmConversationCopy, confirmCopyWhileRunning } from '../services/ui-port.js';
 import { escapeHtml } from '../../sdk/lib/html.js';
 import './bin-modal.js';
 import './info-rail.js';
@@ -2261,6 +2262,13 @@ class ConversationBar extends JugglerElement {
       await showConversationLimitAlert();
       return;
     }
+    // The tab menu's Duplicate copies the whole document, like the footer's and
+    // the fork's; ask before spending that copy on a stray click.
+    if (!await confirmCopyWhileRunning(!!this._session.getConversation(conversationId)?.isProcessing)) return;
+    if (!await confirmConversationCopy(
+      t('Duplicate this conversation?'),
+      t('Duplicating copies the whole conversation into a new one. Large conversations take a while to copy.'),
+      t('Duplicate'))) return;
     const newId = await this._session.duplicateConversation(conversationId);
     if (newId) {
       this._session.switchConversation(newId);
