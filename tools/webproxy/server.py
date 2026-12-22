@@ -471,8 +471,16 @@ class BrowserService:
                         f'scan its QR on the status page (/ui) once'
                     )
 
+            # Wait for the result blocks themselves, not just for the document
+            # to stop changing: a search page renders its shell first, and
+            # reading between the two is what produced "no result blocks" on a
+            # page that has ten of them a moment later.
             results = []
             seen = set()
+            try:
+                page.wait_for_selector(spec['results'], timeout=6000, state='attached')
+            except Exception:  # noqa: BLE001 - an empty page is a real answer
+                pass
             for item in page.query_selector_all(spec['results']):
                 try:
                     title_el = item.query_selector(spec['title'])
