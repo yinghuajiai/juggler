@@ -1,4 +1,4 @@
-.PHONY: build test test-build test-go test-full benchmark dev clean fmt lint lint-files lint-go lint-deadcode lint-pruning lint-js lint-js-rules lint-js-app lint-js-tests lint-js-deadcode lint-types lint-css lint-i18n fix fix-files fix-fmt fix-go fix-js fix-css node-deps help models-sync mac-app install-mac app-icon-embed wails-runtime-embed wails-runtime-build test-wails-patches win-icon release-build-mac mac-dmg mac-dmg-pack win-installer win-installer-pack linux-binaries linux-tarball linux-tarball-pack linux-desktop linux-desktop-files mac-codesign linux-compat-server
+.PHONY: build test test-build test-go test-full benchmark dev clean fmt lint lint-files lint-go lint-deadcode lint-pruning lint-js lint-js-rules lint-js-app lint-js-tests lint-js-deadcode lint-types lint-css lint-i18n fix fix-files fix-fmt fix-go fix-js fix-css node-deps help models-sync mac-app install-mac app-icon-embed wails-runtime-embed wails-runtime-build test-wails-patches win-icon release-build-mac mac-dmg mac-dmg-pack win-installer win-installer-pack linux-binaries linux-tarball linux-tarball-pack linux-desktop linux-desktop-files mac-codesign linux-compat-server webproxy-build
 
 # Binary name
 BINARY_NAME=juggler
@@ -368,7 +368,26 @@ mac-dmg-pack:
 ## binaries into one install dir. Requires the Inno Setup compiler (iscc) and a
 ## prior `make build-windows`. Run on Windows (or wine). Output:
 ## bin/windows/Juggler-$(VERSION)-setup.exe.
-win-installer: build-windows win-installer-pack
+##
+## WEBPROXY_VARIANT picks the Web search helper bundled with it: "slim" fetches
+## its browser on first use (the default), "full" carries one and needs no
+## network at all.
+WEBPROXY_VARIANT ?= slim
+## The Python that builds the helper. Not a runtime dependency of Juggler: the
+## packaged webproxy.exe carries its own interpreter.
+WEBPROXY_PYTHON ?= python3
+ifeq ($(shell command -v $(WEBPROXY_PYTHON) 2>/dev/null),)
+WEBPROXY_PYTHON := python
+endif
+
+win-installer: build-windows webproxy-build win-installer-pack
+
+## webproxy-build: Package the Web search helper (see packaging/webproxy.spec).
+## Its browser is fetched by the slim variant at run time and bundled by the
+## full one.
+webproxy-build:
+	@$(WEBPROXY_PYTHON) -c "import PyInstaller" 2>/dev/null || { echo "PyInstaller is needed: $(WEBPROXY_PYTHON) -m pip install -r tools/webproxy/requirements.txt"; exit 1; }
+	@if [ "$(WEBPROXY_VARIANT)" = "full" ]; then 		$(WEBPROXY_PYTHON) packaging/webproxy.spec --variant full --browser "$${WEBPROXY_BROWSERS:-$$HOME/.webproxy/ms-playwright}"; 	elif [ "$(WEBPROXY_VARIANT)" = "slim" ]; then 		$(WEBPROXY_PYTHON) packaging/webproxy.spec --variant slim; 	else 		echo "WEBPROXY_VARIANT must be slim or full, not '$(WEBPROXY_VARIANT)'"; exit 1; 	fi
 
 ## win-installer-pack: Run Inno Setup over the already-built binaries in
 ## $(WIN_BUILD_DIR), WITHOUT rebuilding them. win-installer = build-windows +
@@ -380,8 +399,8 @@ win-installer-pack:
 	@command -v iscc >/dev/null 2>&1 || { echo "iscc (Inno Setup) not found"; exit 1; }
 	@[ -f "$(WIN_BUILD_DIR)/$(BINARY_NAME).exe" ] || { echo "no $(WIN_BUILD_DIR)/$(BINARY_NAME).exe to package — build the Windows binaries first"; exit 1; }
 	@node scripts/i18n-bundle inno $(WIN_BUILD_DIR)/languages.iss
-	@MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' iscc /DMyAppVersion=$(VERSION) packaging/windows/juggler.iss
-	@echo "→ $(WIN_BUILD_DIR)/Juggler-$(VERSION)-setup.exe"
+	@MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' iscc /DMyAppVersion=$(VERSION) /DWebProxyVariant=$(WEBPROXY_VARIANT) $(if $(filter full,$(WEBPROXY_VARIANT)),/DOutputSuffix=-full) packaging/windows/juggler.iss
+	@echo "→ $(WIN_BUILD_DIR)/Juggler-$(VERSION)$(if $(filter full,$(WEBPROXY_VARIANT)),-full)-setup.exe"
 
 # ── Linux release bundle ────────────────────────────────────────────────────
 # Linux ships the server + desktop app together as one tarball per arch — the

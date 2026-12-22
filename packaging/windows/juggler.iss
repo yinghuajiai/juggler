@@ -19,6 +19,18 @@
   #define MyAppVersion "dev"
 #endif
 
+; Which WebProxy build to install: "slim" fetches its browser on first use,
+; "full" carries one. make passes this through.
+#ifndef WebProxyVariant
+  #define WebProxyVariant "slim"
+#endif
+
+; Appended before "-setup" in the installer's file name: "" for the slim one,
+; "-full" for the one that carries a browser.
+#ifndef OutputSuffix
+  #define OutputSuffix ""
+#endif
+
 #define MyAppName "Juggler"
 #define MyAppPublisher "Julian Storer"
 #define MyAppExeName "juggler-app.exe"
@@ -47,7 +59,9 @@ PrivilegesRequired=lowest
 ; Requires Inno Setup 6.3+ (Chocolatey ships current 6.x).
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\bin\windows
-OutputBaseFilename=Juggler-{#MyAppVersion}-setup
+; The full variant carries a browser, so it is a different installer, not a
+; replacement for the slim one.
+OutputBaseFilename=Juggler-{#MyAppVersion}{#OutputSuffix}-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -63,16 +77,29 @@ ShowLanguageDialog=auto
 [Tasks]
 Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:CommandLineGroup}"
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:AdditionalIconsGroup}"; Flags: unchecked
+Name: "webproxy"; Description: "{cm:WebProxyTask}"; GroupDescription: "{cm:WebProxyGroup}"
+Name: "webproxystartup"; Description: "{cm:WebProxyStartup}"; GroupDescription: "{cm:WebProxyGroup}"; Flags: unchecked
 
 [Files]
 ; The two binaries land in the same {app} dir — the load-bearing invariant.
 Source: "..\..\bin\windows\{#MyAppCliName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\bin\windows\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; WebProxy is the browser WebSearch searches with. It is optional: without it
+; Web search still works through the configured API services. The slim build
+; fetches its browser on first use; the full one carries it and needs none.
+Source: "..\..\dist\webproxy\{#WebProxyVariant}\webproxy\*"; DestDir: "{app}\webproxy"; \
+  Flags: ignoreversion recursesubdirs createallsubdirs; Tasks: webproxy
+Source: "..\..\tools\webproxy\webproxy-launch.vbs"; DestDir: "{app}\webproxy"; \
+  Flags: ignoreversion; Tasks: webproxy
 
 [Icons]
 Name: "{group}\Juggler"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallJuggler}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Juggler"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+; The startup entry runs the launcher with wscript, which shows no console.
+Name: "{userstartup}\WebProxy"; Filename: "{sys}\wscript.exe"; \
+  Parameters: """{app}\webproxy\webproxy-launch.vbs"""; \
+  WorkingDir: "{app}\webproxy"; Tasks: webproxystartup
 
 [Registry]
 ; Append {app} to the user PATH only when the task is selected and it isn't
@@ -83,6 +110,9 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchJuggler}"; \
   Flags: nowait postinstall skipifsilent
+; Start the helper now as well, so the first search does not wait for a sign-in.
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\webproxy\webproxy-launch.vbs"""; \
+  WorkingDir: "{app}\webproxy"; Tasks: webproxy; Flags: nowait postinstall skipifsilent runhidden
 
 [Code]
 function NeedsAddPath(Param: string): Boolean;

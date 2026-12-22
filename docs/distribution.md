@@ -50,6 +50,16 @@ one install directory as siblings and can add `juggler` to your `PATH`. Because
 they land in the same directory in a single install step, the two never drift
 apart. Uninstalling removes both.
 
+The installer can also carry **WebProxy**, the browser the WebSearch tool
+searches with, under `{app}\webproxy`. It is a task in the installer, on by
+default; without it Web search still works through the configured API services.
+Two installers are built:
+
+- `Juggler-<version>-setup.exe` — WebProxy fetches its browser (about 220 MB)
+  on first use, from Google's CDN or npm's Chinese mirror.
+- `Juggler-<version>-full-setup.exe` — WebProxy carries its browser, so it
+  searches with no network access at all. About 250 MB larger.
+
 ### Linux — tarball
 
 The tarball for each architecture contains `juggler`, the terminal server, and

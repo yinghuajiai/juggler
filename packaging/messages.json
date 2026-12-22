@@ -9,6 +9,9 @@
     "DesktopIcon": "Create a desktop shortcut",
     "AdditionalIconsGroup": "Additional icons:",
     "UninstallJuggler": "Uninstall Juggler",
-    "LaunchJuggler": "Launch Juggler"
+    "LaunchJuggler": "Launch Juggler",
+    "WebProxyTask": "Install the local browser search helper (WebProxy)",
+    "WebProxyGroup": "Web search:",
+    "WebProxyStartup": "Start WebProxy when you sign in"
   }
 }

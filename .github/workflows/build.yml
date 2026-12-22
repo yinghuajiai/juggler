@@ -161,13 +161,9 @@ jobs:
           }
           echo "iscc found at $(command -v iscc)"
 
-      - name: Build the Windows binaries and installer
-        shell: bash
-        run: make win-installer
-
-      # WebProxy is the browser the WebSearch tool searches with. Two builds:
-      # one that fetches a browser on first use (small), one that ships it
-      # (works with no network at all).
+      # WebProxy is the browser the WebSearch tool searches with. It is built
+      # before the installer, which packs it: the slim build fetches its browser
+      # on first use, the full one carries it.
       - name: Setup Python for WebProxy
         uses: actions/setup-python@v5
         with:
@@ -196,6 +192,18 @@ jobs:
         shell: bash
         run: |
           python packaging/webproxy.spec --variant full --browser "$PLAYWRIGHT_BROWSERS"
+
+      - name: Build the Windows binaries
+        shell: bash
+        run: make build-windows
+
+      - name: Build the Windows installer (slim WebProxy)
+        shell: bash
+        run: make win-installer-pack WEBPROXY_VARIANT=slim
+
+      - name: Build the Windows installer (full WebProxy)
+        shell: bash
+        run: make win-installer-pack WEBPROXY_VARIANT=full
 
       - name: Write build info
         shell: bash
