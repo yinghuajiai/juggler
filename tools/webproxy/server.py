@@ -46,6 +46,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 logging.basicConfig(
@@ -76,6 +77,40 @@ MAX_RESULTS = 20
 # person thinking rather than a loop. Only applied when the previous search was
 # on the same engine within this window.
 MIN_ENGINE_GAP_S = 1.5
+
+# ── Where the browser lives ─────────────────────────────────────────────────
+
+# Playwright keeps its browsers in a directory of its own. Pointed here, that
+# directory sits beside the service (or in the user's profile), which is what
+# lets a "full" build ship its browser and a slim one fetch it without an
+# administrator's install. Set before Playwright is imported anywhere.
+def _browser_root():
+    """
+    Where the browser is kept: a bundled one if the build shipped it, else the
+    user's own copy.
+
+    A "full" build puts ms-playwright beside the executable, which works with
+    no download at all. A slim build has nothing there, so the first run
+    fetches one into the profile — without administrator rights, since nothing
+    is written outside the user's own directory.
+    """
+    override = os.environ.get('WEBPROXY_BROWSERS')
+    if override:
+        return override
+    if getattr(sys, 'frozen', False):
+        base = os.path.dirname(sys.executable)
+        # PyInstaller's one-directory layout keeps added data under _internal/;
+        # a plain run keeps it beside the executable.
+        for folder in (base, os.path.join(base, '_internal')):
+            beside = os.path.join(folder, 'ms-playwright')
+            if os.path.isdir(beside):
+                return beside
+    return os.path.join(os.path.expanduser('~'), '.webproxy', 'ms-playwright')
+
+
+BROWSER_ROOT = _browser_root()
+os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', BROWSER_ROOT)
+
 
 # ── Engines ─────────────────────────────────────────────────────────────────
 
@@ -115,7 +150,11 @@ ENGINES = {
         'results': 'div.result, div.c-container',
         'title': 'h3.t, h3.c-title',
         'link': 'h3 a, a.c-title-text',
-        'snippet': 'div.c-abstract, span.content-right_8Zs40, div.c-span-last span',
+        # Baidu moved its summaries into hashed class names (cosc-card-content
+        # and friends) with no stable hook; the article's own text is usually
+        # the first long block after the title, so the fallback reads that.
+        'snippet': ('div.c-abstract, span.content-right_8Zs40, div.c-span-last span, '
+                    'div.cosc-card-content, div.cos-space-item, div[class*="content-right_"]'),
     },
     'duckduckgo': {
         'name': 'DuckDuckGo',
@@ -261,6 +300,20 @@ def _realistic_user_agent(version):
 # ── Browser service ─────────────────────────────────────────────────────────
 
 
+def _browser_present(pw):
+    """
+    Whether the browser this Playwright release wants is on disk.
+
+    Asked before launching, because Playwright's own answer to a missing
+    browser is a page of install instructions printed to a console the service
+    does not have.
+    """
+    try:
+        return os.path.exists(pw.chromium.executable_path or '')
+    except Exception:  # noqa: BLE001 - an unreadable answer is "not there"
+        return False
+
+
 class BrowserError(Exception):
     """A request the service could not carry out, with a sentence for the caller."""
 
@@ -335,10 +388,17 @@ class BrowserService:
         from playwright.sync_api import sync_playwright
 
         headful = self.headful
+        if not self._pw:
+            self._pw = sync_playwright().start()
+        if not _browser_present(self._pw):
+            raise BrowserError(
+                'no browser is installed for WebProxy. '
+                'Open http://127.0.0.1:8765/ui and press Install browser, '
+                'or run browser_setup.py.'
+            )
 
         logger.info('starting the browser (profile: %s)', self.profile_dir)
         os.makedirs(self.profile_dir, exist_ok=True)
-        self._pw = sync_playwright().start()
         # Headless, so this runs at login without a window, but the full
         # browser rather than Playwright's headless shell: the shell is
         # fingerprinted, and Bing answers it with a different query's results.
@@ -411,7 +471,7 @@ class BrowserService:
             raise BrowserError(str(error))
         return result.get('value')
 
-    def new_page(self, service):
+    def new_page(self):
         """A page in the persistent context, closed by the caller."""
         # One page per request, from the shared context: cookies and logins are
         # the context's, so the page has them, and closing it puts nothing else
@@ -445,7 +505,7 @@ class BrowserService:
             lang=DEFAULT_LANG,
             region=DEFAULT_REGION,
         )
-        page = self.new_page(self)
+        page = self.new_page()
         _current_page.value = page
         try:
             page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
@@ -498,7 +558,7 @@ class BrowserService:
                     blocks.append({
                         'title': _element_text(title_el),
                         'href': link_el.get_attribute('href') if link_el else '',
-                        'snippet': _element_text(snip_el),
+                        'snippet': _element_text(snip_el) or _block_snippet(item),
                     })
                 except Exception:  # noqa: BLE001 - one bad block is not the page
                     continue
@@ -515,10 +575,13 @@ class BrowserService:
                 if href in seen or self._is_engine_link(href, engine):
                     continue
                 seen.add(href)
+                snippet = ' '.join(block['snippet'].split())
+                if snippet.startswith(block['title']):
+                    snippet = snippet[len(block['title']):].strip()
                 results.append({
                     'title': block['title'],
                     'url': href,
-                    'snippet': ' '.join(block['snippet'].split()),
+                    'snippet': snippet,
                 })
                 if len(results) >= count:
                     break
@@ -638,12 +701,19 @@ class BrowserService:
         return self.call(lambda service: service._fetch_on_thread(url))
 
     def _fetch_on_thread(self, url):
-        page = self.new_page(self)
+        requested = urlparse(url)
+        page = self.new_page()
         try:
             page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
             page.wait_for_timeout(800)
             final_url = page.url
             title = page.title()
+            # A page that bounced to the site's front door has nothing to
+            # read: say so, rather than returning the home page as the article.
+            if _is_front_page(requested, final_url):
+                same_site = urlparse(final_url).netloc.split(':')[0].removeprefix('www.') ==                     urlparse(url).netloc.split(':')[0].removeprefix('www.')
+                note = " (the site's front page)" if same_site else ""
+                raise BrowserError(f"{url} was redirected to {final_url}{note}; there is no article to read")
             for selector in REMOVE_SELECTORS:
                 try:
                     page.eval_on_selector_all(selector, 'els => els.forEach(el => el.remove())')
@@ -656,12 +726,10 @@ class BrowserService:
                     .filter((l, i, arr) => arr.findIndex(x => x.url === l.url) === i)
                     .slice(0, 50)
             ''')
-            text = page.eval_on_selector_all(
-                'main, article, [role="main"], body',
-                'els => { const el = els[0]; return el ? el.innerText : ""; }',
-            )
-            if isinstance(text, list):
-                text = text[0] if text else ''
+            # The article's own block, if the page marks one; otherwise the
+            # densest run of prose in the document, which is what a reader
+            # would call the article.
+            text = _article_text(page)
             lines = [line.strip() for line in (text or '').splitlines()]
             seen = set()
             clean = []
@@ -758,11 +826,59 @@ class BrowserService:
 
     # -- introspection -----------------------------------------------------
 
+    def install_browser(self):
+        """
+        Fetch the browser this Playwright wants, and keep the service usable.
+
+        Runs setup-browser.py beside the service (packaged with it). It is
+        deliberately synchronous: the caller is a person watching a progress
+        line, and a half-installed browser is worse than a slow answer.
+        """
+        # Imported and called in-process: a packaged build runs one executable,
+        # so sys.executable is itself and cannot be handed a script.
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import importlib
+
+        setup = importlib.import_module('browser_setup')
+        importlib.reload(setup)
+        try:
+            found = setup.setup(Path(BROWSER_ROOT), force=False)
+        except setup.SetupError as exc:
+            raise BrowserError(str(exc).strip()) from exc
+        # The browser exists now. The driver that reported it missing is
+        # thrown away and a fresh one started, because a Playwright whose
+        # browser lookup failed closes its own connection to the node driver.
+        self._start_error = None
+        self._version = None
+        try:
+            self._close()
+        except Exception:  # noqa: BLE001 - nothing was open
+            pass
+        self._pw = None
+        self._start()
+        return {'installed': True, 'browser': str(found)}
+
+    def _start(self):
+        """Start the browser thread again after a successful install."""
+        self._ready.clear()
+        self._context = None
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name='browser', daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=60)
+        if self._start_error:
+            raise BrowserError(self._start_error)
+
     def describe(self):
         return {
             'version': self._version,
             'user_agent': self._ua,
             'profile': self.profile_dir,
+            'browsers': BROWSER_ROOT,
+            'browser_ready': self._context is not None and self._start_error is None,
+            'start_error': self._start_error,
         }
 
 
@@ -865,6 +981,84 @@ def _settle(page, quiet_ms=400, limit_ms=6000):
             last = current
         page.wait_for_timeout(quiet_ms)
         waited += quiet_ms
+
+
+def _article_text(page):
+    """
+    The page's article, with the site's furniture left behind.
+
+    Most pages mark the article (`<article>`, `[role=main]`, a class saying
+    so), and then that element is the answer. Many do not, and `body.innerText`
+    is all navigation: menus, footer, related links. So when no marked block
+    holds enough prose, this scores the document's blocks by how much of their
+    text is in sentences rather than link labels, and returns the best run.
+    """
+    text = page.evaluate(r"""
+        (() => {
+            // Score a block by how much of it reads as prose: sentences,
+            // paragraph breaks, few link labels. Navigations and comment
+            // widgets score low, articles score high.
+            const score = (el) => {
+                const text = el.innerText || '';
+                if (text.length < 300) return 0;
+                let linkChars = 0;
+                for (const a of el.querySelectorAll('a')) linkChars += (a.innerText || '').length;
+                const linkShare = Math.min(1, linkChars / Math.max(1, text.length));
+                const paragraphs = text.split(/\n\s*\n/).filter(p => p.trim().length > 60).length;
+                const sentences = (text.match(/[。！？.!?]/g) || []).length;
+                // A block that is one line of 3,000 characters is a gadget,
+                // not an article: paragraph structure is what distinguishes
+                // prose from a wall of text.
+                const structure = Math.min(1, (paragraphs + Math.min(20, sentences)) / 12);
+                return text.length * (1 - linkShare) * structure;
+            };
+            let best = null, bestScore = 0;
+            for (const el of document.querySelectorAll('article, main, [role="main"], div, section')) {
+                const s = score(el);
+                if (s > bestScore) { bestScore = s; best = el; }
+            }
+            return best ? best.innerText : '';
+        })()
+    """)
+    if not isinstance(text, str):
+        text = ''
+    if not text:
+        text = page.inner_text('body') or ''
+    return text
+
+
+def _block_snippet(item):
+    """
+    A result block's own summary, when no known selector found one.
+
+    Retail search pages change their class names often (Baidu's are hashed),
+    but the block always contains its title and then a short line of text. This
+    takes the longest piece of text in the block that is neither the title nor
+    a crowd of link labels.
+    """
+    try:
+        raw = item.evaluate("""
+            el => {
+                const title = (el.querySelector('h3') || {}).innerText || '';
+                const pieces = [...el.querySelectorAll('div, p, span')]
+                    .map(x => (x.innerText || '').trim())
+                    .filter(t => t.length > 20 && t.length < 400 && t !== title.trim());
+                pieces.sort((a, b) => b.length - a.length);
+                return pieces[0] || '';
+            }
+        """)
+    except Exception:  # noqa: BLE001 - the block went away
+        return ''
+    return ' '.join((raw or '').split())
+
+
+def _is_front_page(requested, final):
+    """Whether a fetch was bounced from a page to its site's front door."""
+    before = requested if hasattr(requested, 'netloc') else urlparse(requested)
+    after = final if hasattr(final, 'netloc') else urlparse(final)
+    if before.netloc != after.netloc:
+        return False
+    return after.path.strip('/') == '' and before.path.strip('/') != ''
 
 
 def _element_text(element):
@@ -1031,6 +1225,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path.startswith('/logout/'):
                 engine = path[len('/logout/'):].strip('/')
                 self.send_json(self.service.logout(engine))
+            elif path == '/install-browser':
+                self.send_json(self.service.install_browser())
             elif path == '/ui':
                 self.send_html(render_ui())
             else:
@@ -1039,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(str(exc), 502)
         except Exception as exc:  # noqa: BLE001 - never leak a traceback to a caller
             logger.exception('request failed')
-            self.error(f'内部错误: {exc.__class__.__name__}', 500)
+            self.error(f'内部错误: {exc.__class__.__name__}: {exc}', 500)
 
     def do_POST(self):
         # Nothing here takes a POST: the surface is small on purpose.
@@ -1132,7 +1328,13 @@ def render_ui():
       <dt>浏览器</dt><dd id="version">读取中…</dd>
       <dt>User-Agent</dt><dd id="ua">读取中…</dd>
       <dt>配置目录</dt><dd id="profile">读取中…</dd>
+      <dt>浏览器目录</dt><dd id="browsers">读取中…</dd>
     </dl>
+    <p id="missing" class="warn" hidden>
+      还没有安装浏览器。下载约 220 MB，下载完成后会自动启动。
+      <button id="install" style="margin-left:10px">安装浏览器</button>
+    </p>
+    <p id="installing" class="muted" hidden>正在下载浏览器，请稍候…（约 1–3 分钟）</p>
   </section>
 
   <section class="panel">
@@ -1155,6 +1357,10 @@ async function refresh() {{
   $('#version').textContent = health.version ? 'Chromium ' + health.version : '未知';
   $('#ua').textContent = health.user_agent || '未知';
   $('#profile').textContent = health.profile || '';
+  $('#browsers').textContent = health.browsers || '';
+  const missing = $('#missing');
+  missing.hidden = health.browser_ready !== false;
+  if (health.start_error) $('#version').textContent = health.start_error;
 
   const data = await fetch('/engines').then(r => r.json());
   for (const engine of data.engines) {{
@@ -1165,6 +1371,22 @@ async function refresh() {{
     badge.classList.toggle('on', engine.logged_in);
   }}
 }}
+
+$('#install').addEventListener('click', async () => {{
+  $('#install').disabled = true;
+  $('#installing').hidden = false;
+  try {{
+    const result = await fetch('/install-browser').then(r => r.json());
+    if (result.status === 'error') throw new Error(result.message);
+    $('#installing').textContent = '浏览器已安装，正在启动…';
+  }} catch (e) {{
+    $('#installing').hidden = true;
+    alert('安装失败：' + e.message);
+  }} finally {{
+    $('#install').disabled = false;
+    await refresh();
+  }}
+}});
 
 document.addEventListener('click', async (event) => {{
   const button = event.target.closest('button[data-action]');

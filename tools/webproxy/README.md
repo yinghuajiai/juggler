@@ -21,8 +21,34 @@ Chromium instead of making an HTTP request:
 Windows: double-click `start.bat`.
 macOS / Linux: `./start.sh`.
 
-The first run installs Playwright's Chromium. After that it starts in a second
-or two. It opens `http://127.0.0.1:8765/ui`, the status page.
+The first run fetches its own Chromium (about 220 MB) if the build did not ship
+one. After that it starts in a second or two. It opens
+`http://127.0.0.1:8765/ui`, the status page, which also offers the download as a
+button.
+
+### The browser download
+
+`browser_setup.py` fetches Chrome for Testing, trying Google's CDN and then
+npm's Chinese mirror, and ends with a plain error naming both if neither works.
+It installs under `~/.webproxy/ms-playwright`, so no administrator rights are
+needed.
+
+## Packaged builds
+
+`packaging/webproxy.spec` makes two, both one-directory:
+
+| Build | Size | Browser |
+| --- | --- | --- |
+| `--variant slim` | ~140 MB | fetched on first use |
+| `--variant full` | ~610 MB | included, works offline |
+
+```
+python packaging/webproxy.spec --variant slim
+python packaging/webproxy.spec --variant full --browser ~/.webproxy/ms-playwright
+```
+
+A full build keeps its browser beside the executable and prefers it over any in
+the user's profile.
 
 To start it at login, put a shortcut to `start.bat` in
 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.

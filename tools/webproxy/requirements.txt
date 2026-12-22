@@ -1,1 +1,4 @@
 playwright>=1.40.0
+
+# Only for packaging (packaging/webproxy.spec); the service does not import it.
+pyinstaller>=6.10

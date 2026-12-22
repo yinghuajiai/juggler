@@ -165,6 +165,38 @@ jobs:
         shell: bash
         run: make win-installer
 
+      # WebProxy is the browser the WebSearch tool searches with. Two builds:
+      # one that fetches a browser on first use (small), one that ships it
+      # (works with no network at all).
+      - name: Setup Python for WebProxy
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install WebProxy's build dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tools/webproxy/requirements.txt pyinstaller
+
+      # The full build needs a browser to bundle. Installing it here downloads
+      # the same Chrome-for-Testing build the service asks for at run time.
+      - name: Download Chromium for the full build
+        shell: pwsh
+        run: |
+          $env:PLAYWRIGHT_BROWSERS_PATH = "$env:RUNNER_TEMP\ms-playwright"
+          python -m playwright install chromium
+          Write-Output "PLAYWRIGHT_BROWSERS=$env:PLAYWRIGHT_BROWSERS_PATH" >> $env:GITHUB_ENV
+
+      - name: Build WebProxy (slim)
+        shell: bash
+        run: python packaging/webproxy.spec --variant slim
+
+      - name: Build WebProxy (full)
+        shell: bash
+        run: |
+          python packaging/webproxy.spec --variant full --browser "$PLAYWRIGHT_BROWSERS"
+
       - name: Write build info
         shell: bash
         run: |
@@ -186,6 +218,22 @@ jobs:
             bin/windows/juggler.exe
             bin/windows/juggler-app.exe
             bin/windows/BUILD-INFO.txt
+          if-no-files-found: error
+
+      # The two WebProxy builds travel separately: one is small and asks for a
+      # download, the other carries its browser and is ~600 MB.
+      - name: Upload WebProxy (slim)
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebProxy-windows-slim
+          path: dist/webproxy/slim/webproxy
+          if-no-files-found: error
+
+      - name: Upload WebProxy (full)
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebProxy-windows-full
+          path: dist/webproxy/full/webproxy
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------

@@ -115,3 +115,7 @@ txn_*.json
 .claude/
 
 demo_project/
+
+# WebProxy packaging output and per-machine install marker
+dist/webproxy/
+tools/webproxy/.installed
