@@ -39,6 +39,9 @@ import { validateManifest } from './lib/manifest.js';
  *   a target: return fewer when the service caps its page size.
  * @property {string[]} [allowedDomains] - Only results from these domains
  * @property {string[]} [blockedDomains] - No results from these domains
+ * @property {string} [engine] - The engine to ask, when the service offers a
+ *   choice (a browser backend can search Bing or Baidu, say). A backend that
+ *   searches one service ignores it.
  * @property {AbortSignal} [signal] - Aborted when the tool call is cancelled
  */
 

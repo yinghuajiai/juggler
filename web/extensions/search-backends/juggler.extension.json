@@ -58,6 +58,20 @@
       "label": "Exa API key",
       "help": "Create an API key at https://dashboard.exa.ai/api-keys",
       "capability": "search-backend:exa"
+    },
+    {
+      "key": "browser_search_url",
+      "type": "url",
+      "label": "Local browser service address",
+      "help": "The address tools/webproxy serves on, e.g. http://127.0.0.1:8765. Start it with start.bat; it runs at login and keeps the browser signed in.",
+      "capability": "search-backend:local-browser"
+    },
+    {
+      "key": "browser_search_engine",
+      "type": "string",
+      "label": "Default search engine",
+      "help": "Used when the model names no engine. One of: bing, google, baidu, duckduckgo, zhihu, weibo. Leave empty for bing.",
+      "capability": "search-backend:local-browser"
     }
   ],
   "provides": {

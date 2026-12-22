@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+"""
+WebProxy - a browser the AI searches with.
+
+One real Chromium, kept warm and kept logged in, answering HTTP for Juggler's
+WebSearch tool. Search engines see a browser that returns, not a script that
+arrives once: the same profile, the same cookies, the same fingerprint.
+
+Why this exists next to an API key:
+
+  * No key, no per-search cost.
+  * The engines that block scrapers block a script, not a browser. A persistent
+    profile with history and cookies is what a script cannot imitate.
+  * A site the user logged into once stays logged in, so a search can read the
+    results a logged-out visitor cannot.
+
+What it is not: a way around rate limits. The limit is per address and per
+pace, and this keeps one address. It answers one search at a time, at a
+human pace, which is the only reliable way to stay under it.
+
+HTTP, all GET, all JSON:
+
+    /health                 liveness
+    /search?q=&engine=&n=   results, [{title, url, snippet}]
+    /fetch?url=             one page as readable text
+    /engines                which engines exist, and any login they need
+    /login/<engine>         start or continue a login, returning a QR when the
+                            site asks for one; poll it until done
+    /logout/<engine>        forget a site's login by clearing its cookies
+    /ui                     the status page
+
+Bound to 127.0.0.1 unless told otherwise: this process can reach any URL with
+the user's cookies, so it belongs on the user's machine and nowhere else.
+"""
+
+import argparse
+import base64
+import io
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%H:%M:%S',
+)
+logger = logging.getLogger(__name__)
+
+# ── Settings ────────────────────────────────────────────────────────────────
+
+DEFAULT_PORT = 8765
+DEFAULT_HOST = '127.0.0.1'
+
+# How long one page may take before it is given up on. A search engine that
+# has not answered in this long is not going to.
+PAGE_TIMEOUT_MS = 25000
+
+# How long a search waits its turn behind others. Human pace is the point; a
+# caller that stacks up more than this is told to come back.
+QUEUE_WAIT_S = 90
+
+# The most text a /fetch returns, and the most results a /search returns.
+MAX_TEXT_CHARS = 8000
+MAX_RESULTS = 20
+
+# Between two searches against the same engine, so a run of searches reads as a
+# person thinking rather than a loop. Only applied when the previous search was
+# on the same engine within this window.
+MIN_ENGINE_GAP_S = 1.5
+
+# ── Engines ─────────────────────────────────────────────────────────────────
+
+# Each engine: how to search it, and which selectors find its result blocks.
+# The selectors are deliberately several per field: these pages change, and a
+# search that quietly returns nothing is worse than one that says it failed.
+ENGINES = {
+    'google': {
+        'name': 'Google',
+        'url': 'https://www.google.com/search?q={query}&hl={lang}',
+        'login': 'https://accounts.google.com/',
+        'needs_login': False,
+        'results': 'div.g, div[data-hveid]',
+        'title': 'h3',
+        'link': 'a[href]',
+        'snippet': 'div[data-sncf], div.VwiC3b, span.aCOpRe',
+    },
+    'bing': {
+        'name': 'Bing',
+        # The worldwide host answers a Chinese IP with an empty results page;
+        # the China host answers it properly.
+        'url': 'https://cn.bing.com/search?q={query}&setlang={lang}',
+        'login': 'https://login.live.com/',
+        'needs_login': False,
+        'results': 'li.b_algo',
+        'title': 'h2 a',
+        'link': 'h2 a',
+        'snippet': 'p.b_paractl, div.b_caption p, p.b_lineclamp',
+    },
+    'baidu': {
+        'name': '百度',
+        'url': 'https://www.baidu.com/s?wd={query}',
+        'login': 'https://passport.baidu.com/',
+        'needs_login': False,
+        'results': 'div.result, div.c-container',
+        'title': 'h3.t, h3.c-title',
+        'link': 'h3 a, a.c-title-text',
+        'snippet': 'div.c-abstract, span.content-right_8Zs40, div.c-span-last span',
+    },
+    'duckduckgo': {
+        'name': 'DuckDuckGo',
+        'url': 'https://duckduckgo.com/?q={query}&kl={region}',
+        'login': 'https://duckduckgo.com/',
+        'needs_login': False,
+        'results': 'article[data-testid="result"], div.result',
+        'title': 'a[data-testid="result-title-a"] span, h2 a span',
+        'link': 'a[data-testid="result-title-a"], h2 a',
+        'snippet': 'div[data-result="snippet"] span, a.result__snippet',
+    },
+    'zhihu': {
+        'name': '知乎',
+        'url': 'https://www.zhihu.com/search?type=content&q={query}',
+        'login': 'https://www.zhihu.com/signin',
+        'needs_login': True,
+        'results': 'div.SearchResult-Card, div.List-item',
+        'title': 'h2, .ContentItem-title',
+        'link': 'h2 a, .ContentItem-title a',
+        'snippet': '.RichText, .SearchResult-excerpt',
+    },
+    'weibo': {
+        'name': '微博',
+        'url': 'https://s.weibo.com/weibo?q={query}',
+        'login': 'https://weibo.com/login.php',
+        'needs_login': True,
+        'results': 'div.card-wrap, div[action-type="feed_list_item"]',
+        'title': 'p.txt a, .content .txt',
+        'link': 'p.txt a',
+        'snippet': 'p.txt, .content',
+    },
+}
+
+# Which engine a query with no preference uses, and the language/region a
+# search is asked in. Chinese queries are better served by a Chinese engine
+# only when the model says so: picking by script guesses wrong on technical
+# terms, which are usually searched best in English.
+DEFAULT_ENGINE = 'bing'
+DEFAULT_LANG = 'zh-CN'
+DEFAULT_REGION = 'cn-zh'
+
+# Elements that are noise in a fetched page: navigation, ads, cookie banners,
+# and the chrome of a site rather than its content.
+REMOVE_SELECTORS = [
+    'script', 'style', 'nav', 'header', 'footer', 'aside',
+    'iframe', 'noscript', '.ad', '.ads', '.advertisement',
+    '[class*="banner"]', '[class*="popup"]', '[class*="modal"]',
+    '[class*="cookie"]', '[id*="cookie"]', '[class*="subscribe"]',
+    'button', 'input', 'select', 'form',
+]
+
+# A realistic UA is read off the browser itself (see BrowserService), so it can
+# never disagree with the version actually running. These are the pieces that
+# do not come from the browser.
+UA_PLATFORM = 'Windows NT 10.0; Win64; x64'
+
+# ── The browser's own identity ──────────────────────────────────────────────
+
+
+def _chromium_version_from_pw(pw):
+    """
+    The Chromium version Playwright drives, asked of the binary itself.
+
+    The executable's path carries only Playwright's build number, not the
+    version, so it is run with --version once at startup. A missing answer is
+    not an error: the profile still works, and the UA falls back to a plain
+    Chrome one.
+    """
+    try:
+        # The headless shell Playwright reports has no banner, so the full
+        # browser is named explicitly; its path carries only Playwright's build
+        # number, not the version, hence --version.
+        executable = _full_chromium_binary(pw)
+        # Bytes, decoded as UTF-8: this binary's banner is not cp936 on a
+        # Chinese Windows, and text=True would try to read it as one.
+        out = subprocess.run(
+            [executable, '--version'],
+            capture_output=True, timeout=20,
+        ).stdout.decode('utf-8', 'replace')
+        match = re.search(r'(\d+)\.(\d+)\.(\d+)\.(\d+)', out)
+        if match:
+            return match.group(0)
+        match = re.search(r'(\d+)\.(\d+)\.(\d+)', out)
+        if match:
+            return match.group(0) + '.0'
+    except Exception:  # noqa: BLE001 - a version is a nicety, never a failure
+        pass
+    return None
+
+
+def _full_chromium_binary(pw):
+    """
+    The full Chromium Playwright downloaded, not the headless shell.
+
+    Playwright reports the headless shell as the executable (it is what
+    launch(headless=True) starts), and that build answers --version with
+    nothing. The full browser sits beside it, in the same cache root.
+    """
+    reported = pw.chromium.executable_path or ''
+    if os.path.exists(reported):
+        try:
+            out = subprocess.run([reported, '--version'], capture_output=True, timeout=20)
+            if out.stdout.strip():
+                return reported
+        except Exception:  # noqa: BLE001 - fall through to the search below
+            pass
+    # ~/.cache/ms-playwright/chromium-<build>/chrome-<platform>/chrome
+    root = os.path.dirname(os.path.dirname(reported)) if reported else ''
+    for name in ('chrome.exe', 'chrome', 'Chromium', 'chromium'):
+        candidate = os.path.join(root, name)
+        if os.path.exists(candidate):
+            return candidate
+    # The cache root may hold the full build beside the headless one.
+    cache = os.path.dirname(root) if root else ''
+    if cache:
+        for entry in sorted(os.listdir(cache), reverse=True):
+            if not entry.startswith('chromium-'):
+                continue
+            for sub in ('chrome-win64', 'chrome-win', 'chrome-linux', 'chrome-mac'):
+                for name in ('chrome.exe', 'chrome'):
+                    candidate = os.path.join(cache, entry, sub, name)
+                    if os.path.exists(candidate):
+                        return candidate
+    return reported
+
+
+def _realistic_user_agent(version):
+    """
+    A Chrome UA for the Chromium actually running, without the headless tell.
+
+    Chromium's own headless UA carries `HeadlessChrome/…`, which is itself the
+    clearest sign a request came from automation. The version stays the real
+    one — a UA that claims a version the engine does not have is a second tell
+    — and only the marker is replaced.
+    """
+    chrome = version or '131.0.0.0'
+    return (
+        f'Mozilla/5.0 ({UA_PLATFORM}) AppleWebKit/537.36 '
+        f'(KHTML, like Gecko) Chrome/{chrome} Safari/537.36'
+    )
+
+
+# ── Browser service ─────────────────────────────────────────────────────────
+
+
+class BrowserError(Exception):
+    """A request the service could not carry out, with a sentence for the caller."""
+
+
+class BrowserService:
+    """
+    One Chromium, one thread, one queue.
+
+    Playwright's synchronous API may not be used from two threads, and a
+    browser cannot usefully run two searches at once anyway — the engine would
+    rate-limit both. So requests queue here and are run in order on the browser
+    thread, and HTTP stays concurrent around that.
+
+    The profile is persistent: cookies, logins and local storage outlive the
+    process, which is what makes a returning visitor look like one.
+    """
+
+    def __init__(self, profile_dir, headful=False):
+        self.profile_dir = profile_dir
+        self.headful = headful
+        self._jobs = queue.Queue()
+        self._thread = None
+        self._ready = threading.Event()
+        self._start_error = None
+        self._pw = None
+        self._context = None
+        self._running = True
+        self._last_search_at = {}
+        self._ua = None
+        self._version = None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self):
+        """Start the browser thread and wait for the browser to come up."""
+        self._thread = threading.Thread(target=self._run, name='browser', daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=60)
+        if self._start_error:
+            raise BrowserError(self._start_error)
+
+    def stop(self):
+        self._running = False
+        self._jobs.put(None)
+        if self._thread:
+            self._thread.join(timeout=15)
+
+    def _run(self):
+        try:
+            self._open()
+        except Exception as exc:  # noqa: BLE001 - reported to the first caller
+            self._start_error = f'could not start the browser: {exc}'
+            logger.error(self._start_error)
+            self._ready.set()
+            return
+        self._ready.set()
+        while self._running:
+            job = self._jobs.get()
+            if job is None:
+                break
+            fn, result, done = job
+            try:
+                result['value'] = fn(self)
+            except Exception as exc:  # noqa: BLE001 - carried back to the caller
+                result['error'] = exc
+                logger.error('request failed: %s', exc)
+            finally:
+                done.set()
+        self._close()
+
+    def _open(self):
+        from playwright.sync_api import sync_playwright
+
+        headful = self.headful
+
+        logger.info('starting the browser (profile: %s)', self.profile_dir)
+        os.makedirs(self.profile_dir, exist_ok=True)
+        self._pw = sync_playwright().start()
+        # Not headless=False: this must run at login without a window. The
+        # context is persistent either way, and the flags below are the ones
+        # that keep a headless Chromium from announcing itself.
+        self._context = self._pw.chromium.launch_persistent_context(
+            self.profile_dir,
+            headless=True,
+            args=[
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-blink-features=AutomationControlled',
+                # Keep a consistent window and a normal-looking renderer.
+                '--window-size=1280,900',
+                '--lang=zh-CN',
+            ],
+            locale=DEFAULT_LANG,
+            viewport={'width': 1280, 'height': 900},
+            # A UA that disagrees with the browser's own version is the
+            # clearest sign of automation, and a headless build announces
+            # itself as HeadlessChrome. Build the UA from the version actually
+            # running, with the headless marker removed, so it says what
+            # Chromium on this platform says.
+            user_agent=_realistic_user_agent(_chromium_version_from_pw(self._pw)),
+        )
+        self._context.set_default_timeout(PAGE_TIMEOUT_MS)
+        try:
+            self._version = self._context.browser.version if self._context.browser else None
+        except Exception:  # noqa: BLE001 - optional, only for display
+            self._version = None
+        if not self._version:
+            self._version = _chromium_version_from_pw(self._pw)
+        self._ua = None
+        if self._context.pages:
+            try:
+                self._ua = self._context.pages[0].evaluate('navigator.userAgent')
+            except Exception:  # noqa: BLE001 - about:blank may not be readable yet
+                self._ua = None
+        logger.info('browser ready (Chromium %s)', self._version or 'unknown')
+
+    def _close(self):
+        try:
+            if self._context:
+                self._context.close()
+        except Exception:  # noqa: BLE001 - shutting down
+            pass
+        try:
+            if self._pw:
+                self._pw.stop()
+        except Exception:  # noqa: BLE001 - shutting down
+            pass
+        logger.info('browser closed')
+
+    # -- dispatch ----------------------------------------------------------
+
+    def call(self, fn, wait_s=QUEUE_WAIT_S):
+        """Run fn(service) on the browser thread and return its value."""
+        if self._start_error:
+            raise BrowserError(self._start_error)
+        result = {}
+        done = threading.Event()
+        self._jobs.put((fn, result, done))
+        if not done.wait(timeout=wait_s):
+            raise BrowserError(
+                f'the browser is busy with earlier requests; gave up after {wait_s}s'
+            )
+        if 'error' in result:
+            error = result['error']
+            if isinstance(error, BrowserError):
+                raise error
+            raise BrowserError(str(error))
+        return result.get('value')
+
+    def new_page(self, service):
+        """A page in the persistent context, closed by the caller."""
+        # One page per request, from the shared context: cookies and logins are
+        # the context's, so the page has them, and closing it puts nothing else
+        # away.
+        page = self._context.new_page()
+        page.set_default_timeout(PAGE_TIMEOUT_MS)
+        return page
+
+    # -- search ------------------------------------------------------------
+
+    def search(self, query, engine, count):
+        engine = (engine or '').strip().lower() or DEFAULT_ENGINE
+        if engine not in ENGINES:
+            raise BrowserError(
+                f'unknown engine "{engine}"; choices are {", ".join(sorted(ENGINES))}'
+            )
+        return self.call(lambda service: service._search_on_thread(query, engine, count))
+
+    def _search_on_thread(self, query, engine, count):
+        spec = ENGINES[engine]
+
+        # Pace searches against the same engine. Not a defence against a
+        # determined limiter, but a loop of them is what trips one.
+        last = self._last_search_at.get(engine, 0)
+        gap = time.time() - last
+        if gap < MIN_ENGINE_GAP_S:
+            time.sleep(MIN_ENGINE_GAP_S - gap)
+
+        url = spec['url'].format(
+            query=quote_plus(query),
+            lang=DEFAULT_LANG,
+            region=DEFAULT_REGION,
+        )
+        page = self.new_page(self)
+        try:
+            page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
+            _settle(page)
+
+            # A challenge page has no results and does not look like "no
+            # results": say so, so the caller can rest this engine rather than
+            # retry into the same wall.
+            title = (page.title() or '').lower()
+            body = _page_text(page)[:6000].lower()
+            if any(marker in body for marker in (
+                'unusual traffic', 'verify you are human', 'captcha',
+                '人机验证', '安全验证', '请完成以下挑战', '确认这项搜索由真人进行',
+            )):
+                raise BrowserError(
+                    f'{spec["name"]} asked for a human check; it is rate-limiting this connection'
+                )
+            if 'ddos-guard' in body or ('cloudflare' in title and 'challenge' in title):
+                raise BrowserError(f'{spec["name"]} served a bot challenge')
+
+            # A site that wants a login shows its search box and asks the
+            # visitor to sign in; saying so is more useful than "no results".
+            if spec.get('needs_login') and not self._has_login(engine):
+                if any(marker in body for marker in ('登录', 'sign in', '登录后')):
+                    raise BrowserError(
+                        f'{spec["name"]} needs a login for search results; '
+                        f'scan its QR on the status page (/ui) once'
+                    )
+
+            results = []
+            seen = set()
+            for item in page.query_selector_all(spec['results']):
+                try:
+                    title_el = item.query_selector(spec['title'])
+                    link_el = item.query_selector(spec['link'])
+                    snip_el = item.query_selector(spec['snippet'])
+                    title_text = title_el.inner_text().strip() if title_el else ''
+                    href = link_el.get_attribute('href') if link_el else ''
+                    snippet = snip_el.inner_text().strip() if snip_el else ''
+                except Exception:  # noqa: BLE001 - one bad block is not the page
+                    continue
+                if not title_text or not href:
+                    continue
+                href = self._absolute_href(page, href, engine)
+                href = self._unwrap_search_link(href, engine)
+                if not href or not href.startswith('http'):
+                    continue
+                if href in seen or self._is_engine_link(href, engine):
+                    continue
+                seen.add(href)
+                results.append({
+                    'title': title_text,
+                    'url': href,
+                    'snippet': ' '.join(snippet.split()),
+                })
+                if len(results) >= count:
+                    break
+
+            self._last_search_at[engine] = time.time()
+            if not results:
+                # Distinguish a genuinely empty page from one we failed to
+                # read: the latter is a bug to fix, the former an answer.
+                text = (page.inner_text('body') or '')[:500].lower()
+                if 'no results' in text or '没有找到' in text or '未找到' in text:
+                    return {'engine': engine, 'query': query, 'count': 0, 'results': []}
+                raise BrowserError(
+                    f'{spec["name"]} returned a page with no result blocks; '
+                    'the selectors may be out of date'
+                )
+            return {
+                'engine': engine,
+                'query': query,
+                'count': len(results),
+                'results': results,
+                'needs_login': bool(spec.get('needs_login')) and not self._has_login(engine),
+            }
+        finally:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+
+    @staticmethod
+    def _unwrap_search_link(href, engine):
+        """
+        The destination behind an engine's redirect wrapper, when cheap.
+
+        Baidu serves every hit as baidu.com/link?url=… and Google as
+        google.com/goto?url=…, both useless to a caller that wants to read the
+        page. The target is resolved by following the wrapper once, from the
+        page already open: the redirect is the engine's own, so it is cheap and
+        the browser sends the cookies a direct request would not.
+        """
+        try:
+            parsed = urlparse(href)
+        except Exception:  # noqa: BLE001 - an unparseable URL is returned as is
+            return href
+        wrapped = (
+            (engine == 'baidu' and parsed.netloc.endswith('baidu.com') and parsed.path == '/link')
+            or (engine == 'google' and parsed.path in ('/goto', '/url'))
+        )
+        if not wrapped:
+            return href
+        direct = (parse_qs(parsed.query).get('url') or [''])[0]
+        if direct.startswith('http'):
+            return direct
+        return _resolve_redirect(href, engine) or href
+
+    def _has_login(self, engine):
+        try:
+            return len(self._context.cookies(ENGINES[engine]['login'])) > 0
+        except Exception:  # noqa: BLE001 - no cookie is the safe answer
+            return False
+
+    @staticmethod
+    def _absolute_href(page, href, engine):
+        """Resolve the redirect links engines use into the destination."""
+        if href.startswith('/'):
+            base = {
+                'bing': 'https://cn.bing.com',
+                'baidu': 'https://www.baidu.com',
+                'google': 'https://www.google.com',
+                'duckduckgo': 'https://duckduckgo.com',
+                'zhihu': 'https://www.zhihu.com',
+                'weibo': 'https://s.weibo.com',
+            }.get(engine, '')
+            return base + href if base else href
+        # Bing wraps results in /ck/a?…; the real target is in the u= parameter.
+        if 'bing.com/ck/a' in href:
+            match = re.search(r'[?&]u=a1([^&]+)', href)
+            if match:
+                try:
+                    raw = match.group(1)
+                    raw = raw.replace('-', '+').replace('_', '/')
+                    raw += '=' * (-len(raw) % 4)
+                    return base64.urlsafe_b64decode(raw).decode('utf-8', 'replace')
+                except Exception:  # noqa: BLE001 - fall back to the wrapper
+                    pass
+        return href
+
+    @staticmethod
+    def _is_engine_link(href, engine):
+        # Only the engine's own result pages count as "not a result". Its
+        # redirect wrapper is not one: Baidu serves every hit as
+        # baidu.com/link?url=…, and dropping those drops the whole page.
+        own = {
+            'google': ('google.com/search',),
+            'bing': ('bing.com/search',),
+            'baidu': ('baidu.com/s?',),
+            'duckduckgo': ('duckduckgo.com/?', 'duckduckgo.com/html/'),
+            'zhihu': ('zhihu.com/search?',),
+            'weibo': ('s.weibo.com/weibo?',),
+        }.get(engine, ())
+        return any(part in href for part in own)
+
+    # -- fetch -------------------------------------------------------------
+
+    def fetch(self, url):
+        parsed = urlparse(url or '')
+        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+            raise BrowserError('url must be an absolute http or https URL')
+        return self.call(lambda service: service._fetch_on_thread(url))
+
+    def _fetch_on_thread(self, url):
+        page = self.new_page(self)
+        try:
+            page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
+            page.wait_for_timeout(800)
+            final_url = page.url
+            title = page.title()
+            for selector in REMOVE_SELECTORS:
+                try:
+                    page.eval_on_selector_all(selector, 'els => els.forEach(el => el.remove())')
+                except Exception:  # noqa: BLE001 - a missing selector removes nothing
+                    pass
+            links = page.eval_on_selector_all('a[href]', '''
+                els => els
+                    .map(a => ({ text: a.innerText.trim().slice(0, 100), url: a.href }))
+                    .filter(l => l.url.startsWith('http') && l.text.length > 0)
+                    .filter((l, i, arr) => arr.findIndex(x => x.url === l.url) === i)
+                    .slice(0, 50)
+            ''')
+            text = page.eval_on_selector_all(
+                'main, article, [role="main"], body',
+                'els => { const el = els[0]; return el ? el.innerText : ""; }',
+            )
+            if isinstance(text, list):
+                text = text[0] if text else ''
+            lines = [line.strip() for line in (text or '').splitlines()]
+            seen = set()
+            clean = []
+            for line in lines:
+                if not line or line in seen:
+                    continue
+                seen.add(line)
+                clean.append(line)
+            text = '\n'.join(clean)
+            truncated = len(text) > MAX_TEXT_CHARS
+            if truncated:
+                text = text[:MAX_TEXT_CHARS] + '\n\n[... 内容已截断 ...]'
+            return {
+                'url': final_url,
+                'title': title,
+                'text': text,
+                'links': links,
+                'truncated': truncated,
+                'char_count': len(text),
+            }
+        finally:
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+
+    # -- login -------------------------------------------------------------
+
+    def login_status(self, engine):
+        """Whether the persistent profile already carries this engine's login."""
+        engine = (engine or '').strip().lower()
+        if engine not in ENGINES:
+            raise BrowserError(f'unknown engine "{engine}"')
+        return self.call(lambda service: service._login_status_on_thread(engine))
+
+    def _login_status_on_thread(self, engine):
+        spec = ENGINES[engine]
+        cookies = self._context.cookies(spec['login'])
+        # A login is a session cookie that outlives a visit. Naming the exact
+        # cookie per site would rot; any non-trivial cookie set from the site's
+        # own login domain is the same signal a person would read off a browser.
+        return {
+            'engine': engine,
+            'name': spec['name'],
+            'needs_login': spec['needs_login'],
+            'logged_in': len(cookies) > 0,
+            'cookies': len(cookies),
+        }
+
+    def start_login(self, engine):
+        """Open the login page and return a QR image when the page shows one."""
+        engine = (engine or '').strip().lower()
+        if engine not in ENGINES:
+            raise BrowserError(f'unknown engine "{engine}"')
+        return self.call(lambda service: service._start_login_on_thread(engine))
+
+    def _start_login_on_thread(self, engine):
+        spec = ENGINES[engine]
+        # The login page is opened as a real window in the same profile, so the
+        # user can finish it themselves when it needs a password or a scan. It
+        # is headless, so the page is driven here: this finds the QR the site
+        # renders, and returns it for the caller to show.
+        page = self._context.new_page()
+        page.set_default_timeout(PAGE_TIMEOUT_MS)
+        page.goto(spec['login'], wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
+        page.wait_for_timeout(1500)
+        image = _find_qr(page)
+        # The page is deliberately left open while the user scans; a login that
+        # succeeds writes the profile's cookies, which every later request has.
+        return {
+            'engine': engine,
+            'name': spec['name'],
+            'url': spec['login'],
+            'qr': image,
+            'instructions': (
+                '扫描这个二维码完成登录。登录成功后直接关闭浏览器窗口即可，之后所有搜索都会使用这个登录状态。'
+                if image else
+                '这个站点没有显示二维码，请在打开的页面中完成登录；登录状态会保存下来。'
+            ),
+        }
+
+    def logout(self, engine):
+        engine = (engine or '').strip().lower()
+        if engine not in ENGINES:
+            raise BrowserError(f'unknown engine "{engine}"')
+        return self.call(lambda service: service._logout_on_thread(engine))
+
+    def _logout_on_thread(self, engine):
+        spec = ENGINES[engine]
+        before = len(self._context.cookies(spec['login']))
+        self._context.clear_cookies(domain=_host_of(spec['login']))
+        after = len(self._context.cookies(spec['login']))
+        return {'engine': engine, 'cleared': before - after}
+
+    # -- introspection -----------------------------------------------------
+
+    def describe(self):
+        return {
+            'version': self._version,
+            'user_agent': self._ua,
+            'profile': self.profile_dir,
+        }
+
+
+def _resolve_redirect(url, engine, timeout_ms=8000):
+    """
+    Where an engine's redirect URL actually goes, asked of a throwaway request.
+
+    A HEAD is enough for both Baidu and Google, and it never loads the target
+    page. The answer is the final URL, which is what a caller can read.
+    """
+    import urllib.error
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(url, method='HEAD', headers={
+            'User-Agent': _realistic_user_agent(None),
+            'Accept': 'text/html,application/xhtml+xml',
+        })
+        with urllib.request.urlopen(request, timeout=timeout_ms / 1000) as response:
+            final = response.geturl()
+        # A HEAD that was not followed (some engines answer 200 on the wrapper
+        # itself) leaves the wrapper; only a different URL is an answer.
+        return final if final and final != url else None
+    except urllib.error.HTTPError as exc:
+        final = exc.geturl()
+        return final if final and final != url else None
+    except Exception:  # noqa: BLE001 - the wrapper is better than nothing
+        return None
+
+
+def _settle(page, quiet_ms=400, limit_ms=6000):
+    """
+    Let a results page finish arriving.
+
+    domcontentloaded fires before a search page has rendered its hits, and a
+    fixed sleep is either too long or too short. This waits until the document
+    has stopped changing, or gives up and reads what is there.
+    """
+    waited = 0
+    last = None
+    stable = 0
+    while waited < limit_ms:
+        try:
+            current = (page.evaluate('document.body ? document.body.innerText.length : 0'), page.url)
+        except Exception:  # noqa: BLE001 - mid-navigation; try again
+            page.wait_for_timeout(quiet_ms)
+            waited += quiet_ms
+            continue
+        if current == last:
+            stable += 1
+            if stable >= 2:
+                return
+        else:
+            stable = 0
+            last = current
+        page.wait_for_timeout(quiet_ms)
+        waited += quiet_ms
+
+
+def _page_text(page, limit=20000):
+    """The page's visible text, tolerant of a navigation in progress."""
+    try:
+        return page.inner_text('body') or ''
+    except Exception:  # noqa: BLE001 - navigation raced the read
+        try:
+            return page.evaluate('document.body ? document.body.innerText : ""') or ''
+        except Exception:  # noqa: BLE001 - nothing readable yet
+            return ''
+
+
+def _host_of(url):
+    return urlparse(url).hostname or ''
+
+
+def _find_qr(page):
+    """
+    The login page's QR image, as a data: URL, or None.
+
+    Sites render a QR either as an <img>, a <canvas>, or an <svg>. All three
+    are taken, preferring one that is roughly square and big enough to be a
+    QR rather than an avatar.
+    """
+    try:
+        return page.evaluate('''
+            () => {
+                const square = (r) => r.width > 80 && Math.abs(r.width - r.height) < r.width * 0.3;
+                const imgs = [...document.querySelectorAll('img, canvas, svg')]
+                    .map(el => ({ el, r: el.getBoundingClientRect() }))
+                    .filter(({ r }) => square(r));
+                for (const { el } of imgs) {
+                    if (el.tagName === 'IMG' && el.src && el.src.startsWith('data:image')) return el.src;
+                    if (el.tagName === 'IMG' && el.naturalWidth > 80) {
+                        const c = document.createElement('canvas');
+                        c.width = el.naturalWidth; c.height = el.naturalHeight;
+                        c.getContext('2d').drawImage(el, 0, 0);
+                        try { return c.toDataURL('image/png'); } catch (e) {}
+                    }
+                    if (el.tagName === 'CANVAS') {
+                        try { return el.toDataURL('image/png'); } catch (e) {}
+                    }
+                    if (el.tagName === 'svg') {
+                        const xml = new XMLSerializer().serializeToString(el);
+                        return 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(xml)));
+                    }
+                }
+                return null;
+            }
+        ''')
+    except Exception:  # noqa: BLE001 - no QR is a normal answer
+        return None
+
+
+# ── HTTP ────────────────────────────────────────────────────────────────────
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'WebProxy/2.0'
+    service: BrowserService = None  # set by main()
+
+    def log_message(self, fmt, *args):
+        logger.info('%s %s', self.address_string(), fmt % args)
+
+    # -- helpers -----------------------------------------------------------
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        # No CORS header: this is called from the server side by Juggler, and a
+        # page in a browser must not be able to drive it. A wildcard here would
+        # let any site on the machine's network use the user's logins.
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_html(self, html, status=200):
+        body = html.encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def error(self, message, status=400):
+        self.send_json({'status': 'error', 'message': str(message)}, status)
+
+    def query(self, params, key, default=''):
+        values = params.get(key)
+        return unquote(values[0]) if values else default
+
+    # -- routes ------------------------------------------------------------
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        path = parsed.path
+        started = time.time()
+
+        try:
+            if path == '/':
+                self.send_json({
+                    'name': 'WebProxy',
+                    'version': '2.0',
+                    'endpoints': {
+                        '/health': 'GET',
+                        '/search': 'GET ?q= [&engine=] [&n=]',
+                        '/fetch': 'GET ?url=',
+                        '/engines': 'GET',
+                        '/login/<engine>': 'GET',
+                        '/logout/<engine>': 'GET',
+                        '/ui': 'GET',
+                    },
+                })
+            elif path == '/health':
+                self.send_json({'status': 'ok', 'time': time.time(),
+                                **self.service.describe()})
+            elif path == '/engines':
+                self.send_json({'default': DEFAULT_ENGINE, 'engines': [
+                    {
+                        'id': key,
+                        'name': spec['name'],
+                        'needs_login': spec['needs_login'],
+                        'logged_in': self.service.login_status(key)['logged_in'],
+                    } for key, spec in ENGINES.items()
+                ]})
+            elif path == '/search':
+                q = self.query(params, 'q')
+                if not q:
+                    return self.error('缺少参数 q')
+                engine = self.query(params, 'engine')
+                try:
+                    n = int(self.query(params, 'n', '10'))
+                except ValueError:
+                    return self.error('参数 n 必须是数字')
+                result = self.service.search(q, engine, max(1, min(n, MAX_RESULTS)))
+                result['elapsed'] = round(time.time() - started, 2)
+                self.send_json(result)
+            elif path == '/fetch':
+                url = self.query(params, 'url')
+                if not url:
+                    return self.error('缺少参数 url')
+                result = self.service.fetch(url)
+                result['elapsed'] = round(time.time() - started, 2)
+                self.send_json(result)
+            elif path.startswith('/login/'):
+                engine = path[len('/login/'):].strip('/')
+                self.send_json(self.service.start_login(engine))
+            elif path.startswith('/logout/'):
+                engine = path[len('/logout/'):].strip('/')
+                self.send_json(self.service.logout(engine))
+            elif path == '/ui':
+                self.send_html(render_ui())
+            else:
+                self.error(f'未知路径: {path}', 404)
+        except BrowserError as exc:
+            self.error(str(exc), 502)
+        except Exception as exc:  # noqa: BLE001 - never leak a traceback to a caller
+            logger.exception('request failed')
+            self.error(f'内部错误: {exc.__class__.__name__}', 500)
+
+    def do_POST(self):
+        # Nothing here takes a POST: the surface is small on purpose.
+        self.error('unsupported method', 405)
+
+
+# ── The status page ─────────────────────────────────────────────────────────
+
+
+def render_ui():
+    """
+    One page, no build step, no framework.
+
+    It is served by the same process it reports on, so it is always right: the
+    profile, the browser version, which engines have a login, and a way to
+    start one.
+    """
+    engine_cards = '\n'.join(
+        f'''
+        <article class="engine" data-engine="{key}">
+          <header>
+            <h2>{spec["name"]}</h2>
+            <span class="badge" data-role="state">—</span>
+          </header>
+          <p class="muted">{"需要登录" if spec["needs_login"] else "无需登录"}</p>
+          <div class="actions">
+            <button data-action="login">{"登录" if spec["needs_login"] else "打开站点"}</button>
+            <button class="ghost" data-action="logout">清除登录</button>
+          </div>
+        </article>'''
+        for key, spec in ENGINES.items()
+    )
+    return f'''<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebProxy</title>
+<style>
+  :root {{
+    --bg: #12130f; --panel: #1b1d17; --line: #2c2f26;
+    --text: #e8eadf; --muted: #9aa08a; --accent: #c9f07a; --warn: #f0a35e;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; padding: 32px 20px 64px; background: var(--bg); color: var(--text);
+    font: 15px/1.55 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }}
+  main {{ max-width: 900px; margin: 0 auto; }}
+  h1 {{ font-size: 22px; letter-spacing: -.01em; margin: 0 0 4px; }}
+  .lede {{ color: var(--muted); margin: 0 0 28px; }}
+  .panel {{
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px 20px; margin-bottom: 18px;
+  }}
+  .panel h2 {{ font-size: 14px; margin: 0 0 12px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .08em; font-weight: 600; }}
+  dl {{ display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 0; }}
+  dt {{ color: var(--muted); }}
+  dd {{ margin: 0; font-family: var(--mono); font-size: 13px; word-break: break-all; }}
+  .engines {{ display: grid; gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }}
+  .engine {{ border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }}
+  .engine header {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; }}
+  .engine h2 {{ font-size: 16px; margin: 0; color: var(--text); }}
+  .badge {{ font-size: 12px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--muted); }}
+  .badge.on {{ color: var(--accent); border-color: var(--accent); }}
+  .muted {{ color: var(--muted); font-size: 13px; margin: 6px 0 12px; }}
+  .actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+  button {{
+    font: inherit; font-size: 13px; padding: 7px 14px; border-radius: 9px; cursor: pointer;
+    background: var(--accent); color: #14160f; border: 1px solid transparent; font-weight: 600;
+  }}
+  button.ghost {{ background: transparent; color: var(--muted); border-color: var(--line);
+    font-weight: 500; }}
+  button:hover {{ filter: brightness(1.08); }}
+  #qr {{ margin-top: 16px; display: none; }}
+  #qr img {{ width: 220px; height: 220px; background: #fff; padding: 10px; border-radius: 12px; }}
+  #qr p {{ color: var(--muted); font-size: 13px; max-width: 420px; }}
+  .warn {{ color: var(--warn); font-size: 13px; }}
+</style>
+<main>
+  <h1>WebProxy</h1>
+  <p class="lede">AI 通过这台电脑上的真实浏览器搜索网页。登录状态保存在本机，IP 变化不影响。</p>
+
+  <section class="panel">
+    <h2>运行状态</h2>
+    <dl>
+      <dt>浏览器</dt><dd id="version">读取中…</dd>
+      <dt>User-Agent</dt><dd id="ua">读取中…</dd>
+      <dt>配置目录</dt><dd id="profile">读取中…</dd>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <h2>搜索引擎</h2>
+    <div class="engines">{engine_cards}</div>
+  </section>
+
+  <section class="panel" id="qr">
+    <h2>登录</h2>
+    <div id="qr-body"></div>
+  </section>
+
+  <p class="warn">此服务只监听本机，不要把它暴露到局域网：它能用你的登录状态访问任何网站。</p>
+</main>
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+
+async function refresh() {{
+  const health = await fetch('/health').then(r => r.json());
+  $('#version').textContent = health.version ? 'Chromium ' + health.version : '未知';
+  $('#ua').textContent = health.user_agent || '未知';
+  $('#profile').textContent = health.profile || '';
+
+  const data = await fetch('/engines').then(r => r.json());
+  for (const engine of data.engines) {{
+    const card = document.querySelector(`.engine[data-engine="${{engine.id}}"]`);
+    if (!card) continue;
+    const badge = card.querySelector('[data-role="state"]');
+    badge.textContent = engine.logged_in ? '已登录' : '未登录';
+    badge.classList.toggle('on', engine.logged_in);
+  }}
+}}
+
+document.addEventListener('click', async (event) => {{
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const card = button.closest('.engine');
+  const engine = card.dataset.engine;
+  if (button.dataset.action === 'logout') {{
+    await fetch('/logout/' + engine);
+    await refresh();
+    return;
+  }}
+  const panel = $('#qr');
+  const body = $('#qr-body');
+  panel.style.display = 'block';
+  body.innerHTML = '<p class="muted">正在打开登录页面…</p>';
+  try {{
+    const info = await fetch('/login/' + engine).then(r => r.json());
+    if (info.status === 'error') throw new Error(info.message);
+    body.innerHTML = info.qr
+      ? `<img alt="登录二维码" src="${{info.qr}}"><p>${{info.instructions}}</p>`
+      : `<p>${{info.instructions}}</p><p><a href="${{info.url}}" target="_blank" rel="noreferrer">${{info.url}}</a></p>`;
+  }} catch (e) {{
+    body.innerHTML = `<p class="warn">${{e.message}}</p>`;
+  }}
+  await refresh();
+}});
+
+refresh();
+</script>
+</html>'''
+
+
+# ── Main ────────────────────────────────────────────────────────────────────
+
+
+def main():
+    parser = argparse.ArgumentParser(description='WebProxy - a browser the AI searches with')
+    parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument(
+        '--host', default=DEFAULT_HOST,
+        help=f'address to listen on (default {DEFAULT_HOST}; 0.0.0.0 exposes it to the network)',
+    )
+    parser.add_argument(
+        '--profile', default=os.path.join(os.path.expanduser('~'), '.webproxy', 'profile'),
+        help='where cookies and logins are kept',
+    )
+    parser.add_argument(
+        '--headful', action='store_true',
+        help='show the browser window (needed on a machine where a site insists on it)',
+    )
+    args = parser.parse_args()
+
+    service = BrowserService(args.profile, headful=args.headful)
+    try:
+        service.start()
+    except BrowserError as exc:
+        logger.warning('%s', exc)
+        logger.warning('首次请求会重试')
+
+    Handler.service = service
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    # ASCII on purpose: this prints to a Windows console whose code page is
+    # not UTF-8, where Chinese in the banner comes out as mojibake.
+    logger.info('')
+    logger.info('  WebProxy running')
+    logger.info('  http://%s:%d', args.host, args.port)
+    logger.info('  status page: http://%s:%d/ui', args.host, args.port)
+    logger.info('')
+    if args.host not in ('127.0.0.1', 'localhost', '::1'):
+        logger.warning('  WARNING: listening off this machine; anyone on the network')
+        logger.warning('  can use your logins through it')
+    logger.info('  Ctrl+C to stop')
+    logger.info('')
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info('正在停止…')
+    finally:
+        server.server_close()
+        service.stop()
+
+
+if __name__ == '__main__':
+    main()

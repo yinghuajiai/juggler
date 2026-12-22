@@ -15,6 +15,7 @@ const t = translator('@juggler/core');
  * @property {string} query - The search query
  * @property {string[]} [allowed_domains] - Only include results from these domains
  * @property {string[]} [blocked_domains] - Exclude results from these domains
+ * @property {string} [engine] - The search engine to ask, when the service offers a choice
  */
 
 /** @typedef {import('juggler/search-backend').SearchResultItem} WebSearchResultItem */
@@ -95,6 +96,10 @@ class WebSearchContextItem extends ContextItem {
           type: 'array',
           items: { type: 'string' },
           description: markUntranslated('Exclude search results from these domains')
+        },
+        engine: {
+          type: 'string',
+          description: markUntranslated('Which search engine to ask, when the service offers a choice (for example bing, google, baidu, duckduckgo); omit to use the default')
         }
       },
       required: ['query']
@@ -103,7 +108,7 @@ class WebSearchContextItem extends ContextItem {
     // The same whatever the user's order is: the tool list is part of the cached
     // prompt, and the result names the service that answered. The examples are
     // there so that instructions to "use Exa" lead the model here.
-    const description = markUntranslated('Searches the web with the search services the user has set up (e.g. Exa, Tavily, Brave, DuckDuckGo); there is no separate tool for each. Returns up to 10 results with titles, URLs, and descriptions. Supports domain filtering.');
+    const description = markUntranslated('Searches the web with the search services the user has set up (e.g. Exa, Tavily, Brave, DuckDuckGo); there is no separate tool for each. Returns up to 10 results with titles, URLs, and descriptions. Supports domain filtering. A service that can search several engines takes one in the engine argument, for example bing, google, baidu or duckduckgo.');
 
     return [
       {
@@ -136,9 +141,10 @@ class WebSearchContextItem extends ContextItem {
    * @param {string} query - Search query
    * @param {string[]} [allowedDomains] - Allowed domains
    * @param {string[]} [blockedDomains] - Blocked domains
+   * @param {string} [engine] - The engine to ask, when the backend offers a choice
    * @returns {Promise<WebSearchResult>} Search result
    */
-  async search(query, allowedDomains, blockedDomains) {
+  async search(query, allowedDomains, blockedDomains, engine) {
     const backends = await this.resolveBackends();
     if (backends.length === 0) {
       throw new Error('No web search service is available: none is chosen in Settings → Web search, or every one chosen is switched off or not installed. Carry on without search, or ask the user to choose one there.');
@@ -162,6 +168,7 @@ class WebSearchContextItem extends ContextItem {
           count: MAX_RESULTS,
           allowedDomains,
           blockedDomains,
+          ...(engine ? { engine } : {}),
           signal: this.signal
         });
         const filtered = filterResults(Array.isArray(response?.results) ? response.results : [], allowedDomains, blockedDomains);
@@ -234,7 +241,8 @@ class WebSearchContextItem extends ContextItem {
     return await this.search(
       searchParams.query,
       searchParams.allowed_domains,
-      searchParams.blocked_domains
+      searchParams.blocked_domains,
+      searchParams.engine
     );
   }
 
