@@ -300,6 +300,25 @@ def _realistic_user_agent(version):
 # ── Browser service ─────────────────────────────────────────────────────────
 
 
+def _driver_runs(driver_dir):
+    """Whether the bundled driver starts at all, and what it says."""
+    node = os.path.join(driver_dir, 'node.exe' if os.name == 'nt' else 'node')
+    cli = os.path.join(driver_dir, 'package', 'cli.js')
+    if not (os.path.exists(node) and os.path.exists(cli)):
+        return {'node': os.path.exists(node), 'cli': os.path.exists(cli), 'error': 'missing'}
+    try:
+        process = subprocess.run([node, cli, '--version'], capture_output=True, timeout=60)
+        return {
+            'node': True,
+            'cli': True,
+            'rc': process.returncode,
+            'out': (process.stdout or b'').decode('utf-8', 'replace').strip()[:200],
+            'err': (process.stderr or b'').decode('utf-8', 'replace').strip()[-300:],
+        }
+    except Exception as exc:  # noqa: BLE001 - the diagnostic reports, never raises
+        return {'node': True, 'cli': True, 'error': str(exc)}
+
+
 def _browser_present(pw):
     """
     Whether the browser this Playwright release wants is on disk.
@@ -871,6 +890,20 @@ class BrowserService:
         if self._start_error:
             raise BrowserError(self._start_error)
 
+    def diagnostics(self):
+        """What a support report needs: which browser, which driver, what failed."""
+        import playwright
+
+        return {
+            'frozen': bool(getattr(sys, 'frozen', False)),
+            'executable': sys.executable,
+            'playwright': playwright.__file__,
+            'driver': os.path.join(os.path.dirname(playwright.__file__), 'driver'),
+            'browser_root': BROWSER_ROOT,
+            'start_error': self._start_error,
+            'driver_runs': _driver_runs(os.path.join(os.path.dirname(playwright.__file__), 'driver')),
+        }
+
     def describe(self):
         return {
             'version': self._version,
@@ -1225,6 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path.startswith('/logout/'):
                 engine = path[len('/logout/'):].strip('/')
                 self.send_json(self.service.logout(engine))
+            elif path == '/diagnostics':
+                self.send_json(self.service.diagnostics())
             elif path == '/install-browser':
                 self.send_json(self.service.install_browser())
             elif path == '/ui':

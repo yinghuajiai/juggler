@@ -110,10 +110,25 @@ for source, destination in data:
 if VARIANT == 'full':
     if not BROWSER or not BROWSER.exists():
         raise SystemExit('--variant full needs --browser pointing at a Playwright browsers directory')
-    # BROWSER is the browser root (holding chromium-<rev>/), copied beside the
-    # executable. The service points PLAYWRIGHT_BROWSERS_PATH at that folder,
-    # so a build with no network can still search.
-    args += ['--add-data', f'{BROWSER}{os.pathsep}ms-playwright']
+
+    # BROWSER is a Playwright browsers root, which also holds the headless
+    # shell, ffmpeg and the linker check — none of which this ever launches.
+    # Only the Chromium folders are bundled, which is most of a full build's
+    # weight avoided.
+    import shutil
+    import tempfile
+
+    stage = Path(tempfile.mkdtemp(prefix='webproxy-bundle-')) / 'ms-playwright'
+    stage.mkdir(parents=True)
+    copied = []
+    for entry in BROWSER.iterdir():
+        if entry.is_dir() and entry.name.startswith('chromium-'):
+            shutil.copytree(entry, stage / entry.name)
+            copied.append(entry.name)
+    if not copied:
+        raise SystemExit(f'{BROWSER} holds no chromium-* folder to bundle')
+    print(f'[webproxy.spec] bundling {", ".join(copied)}', file=sys.stderr)
+    args += ['--add-data', f'{stage}{os.pathsep}ms-playwright']
 
 args += REST
 
