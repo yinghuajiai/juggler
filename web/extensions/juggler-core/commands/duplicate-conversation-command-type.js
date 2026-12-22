@@ -6,6 +6,7 @@
 import CommandType from 'juggler/command-type';
 import { translator } from 'juggler/i18n';
 import { extractErrorMessage } from 'juggler/ui';
+import { confirmConversationCopy, confirmCopyWhileRunning } from '../../js/services/ui-port.js';
 
 const t = translator('@juggler/core');
 
@@ -45,6 +46,19 @@ class DuplicateConversationCommandType extends CommandType {
     const session = sourceConversation?.session;
     if (!session) {
       return { handled: true, message: t("Can't duplicate: this conversation has no session."), error: true };
+    }
+
+    // /duplicate is the same whole-document copy the buttons make. A confirmation
+    // backed by a presenter is the ordinary case; a test or headless page has no
+    // presenter and proceeds, so the command still works where nobody can answer.
+    if (!await confirmCopyWhileRunning(!!sourceConversation.isProcessing)) {
+      return { handled: true };
+    }
+    if (!await confirmConversationCopy(
+      t('Duplicate this conversation?'),
+      t('Duplicating copies the whole conversation into a new one. Large conversations take a while to copy.'),
+      t('Duplicate'))) {
+      return { handled: true };
     }
 
     try {
