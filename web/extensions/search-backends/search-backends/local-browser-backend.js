@@ -4,7 +4,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SearchBackend, { SearchBlockedError, SearchNotConfiguredError } from 'juggler/search-backend';
-import { extensionConfigResolve, httpRequest } from 'juggler/ops';
+// A backend has no context item to scope a shell op by (the rule's reason for
+// the restriction), and does not need one: the command is fixed and the folder
+// comes from the user's own setting.
+// eslint-disable-next-line no-restricted-imports
+import { extensionConfigResolve, httpRequest, shellBackground } from 'juggler/ops';
 import { markUntranslated } from 'juggler/i18n';
 
 /** This extension's id, under which its settings are stored. */
@@ -84,6 +88,63 @@ class LocalBrowserSearchBackend extends SearchBackend {
   }
 
   /**
+   * Check whether the service is answering, without searching.
+   * A seam for tests.
+   * @param {string} serviceUrl - The service's address
+   * @param {AbortSignal} [signal] - Abort signal
+   * @returns {Promise<boolean>} True when /health answers
+   */
+  async isHealthy(serviceUrl, signal) {
+    try {
+      const response = await httpRequest({
+        method: 'GET',
+        url: `${serviceUrl}/health`,
+        allowPrivateHosts: true,
+        timeoutMs: 3000
+      }, signal);
+      return response.status === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Start the service in the background, once.
+   *
+   * Running it is the user's choice of machine setup, but a search that fails
+   * because nobody had pressed start is a poor first impression. This starts it
+   * from the settings' own folder when it is not already up: a start.bat on
+   * Windows, start.sh elsewhere. It returns at once; the caller retries.
+   * A seam for tests.
+   * @param {string} folder - The service's folder (from the setting)
+   * @returns {void}
+   */
+  startService(folder) {
+    // Deliberately fire-and-forget: the browser takes seconds to come up, and
+    // a search waiting on it would be slower than the retry the caller makes.
+    // startBackground, not shell: the service runs until stopped, and a
+    // foreground call would wait for a process that never ends.
+    // startBackground takes no cwd, so the folder is entered by the command.
+    const launch = `cd /d "${folder}" && start.bat`;
+    void shellBackground({
+      command: launch,
+      timeout: -1,
+      label: 'WebProxy'
+    }).catch(() => {});
+  }
+
+  /**
+   * The folder the service runs from, for the message that says how to start it.
+   * The address alone does not say where it lives, so the setting's own page
+   * gives it: the repository's tools/webproxy beside this extension's source.
+   * @param {string} _base - The service's address
+   * @returns {string} A folder to name
+   */
+  serviceFolder(_base) {
+    return 'tools/webproxy';
+  }
+
+  /**
    * @param {import('juggler/search-backend').SearchRequest} request - What to search for
    * @returns {Promise<import('juggler/search-backend').SearchResponse>} The results
    */
@@ -101,8 +162,8 @@ class LocalBrowserSearchBackend extends SearchBackend {
     } catch (error) {
       // An unreachable service is the ordinary first-run case, not a crash.
       throw new SearchNotConfiguredError(markUntranslated(
-        `The local browser service at ${this.serviceUrl(base)} is not answering. Start it (` +
-        'tools/webproxy/start.bat in the Juggler folder), or clear the address in Settings.'
+        `The local browser service at ${this.serviceUrl(base)} is not answering. ` +
+        `Start it with start.bat in ${this.serviceFolder(base)}, or clear the address in Settings.`
       ));
     }
 

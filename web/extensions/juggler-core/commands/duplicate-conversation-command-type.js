@@ -6,7 +6,6 @@
 import CommandType from 'juggler/command-type';
 import { translator } from 'juggler/i18n';
 import { extractErrorMessage } from 'juggler/ui';
-import { confirmConversationCopy, confirmCopyWhileRunning } from '../../js/services/ui-port.js';
 
 const t = translator('@juggler/core');
 
@@ -48,17 +47,28 @@ class DuplicateConversationCommandType extends CommandType {
       return { handled: true, message: t("Can't duplicate: this conversation has no session."), error: true };
     }
 
-    // /duplicate is the same whole-document copy the buttons make. A confirmation
-    // backed by a presenter is the ordinary case; a test or headless page has no
-    // presenter and proceeds, so the command still works where nobody can answer.
-    if (!await confirmCopyWhileRunning(!!sourceConversation.isProcessing)) {
-      return { handled: true };
+    // /duplicate is the same whole-document copy the buttons make, so it asks
+    // the same question first. The dialog is reached through the window global,
+    // as every extension reaches the app's dialogs: a command may not import
+    // app modules, which the engine would have to fetch from the page's own
+    // origin. A page with no dialog (the engine realm, a headless test) has
+    // nobody to ask and proceeds.
+    const ask = /** @type {{showConfirm?: (message: string, title: string, options?: Record<string, unknown>) => Promise<boolean>}} */ (window).showConfirm;
+    if (sourceConversation.isProcessing && ask) {
+      const proceed = await ask(
+        t('This conversation is still working. The copy will hold the turn as far as it has got, not its answer.'),
+        t('Copy a conversation that is still running?'),
+        { confirmText: t('Copy anyway'), cancelText: t('Cancel') }
+      );
+      if (!proceed) return { handled: true };
     }
-    if (!await confirmConversationCopy(
-      t('Duplicate this conversation?'),
-      t('Duplicating copies the whole conversation into a new one. Large conversations take a while to copy.'),
-      t('Duplicate'))) {
-      return { handled: true };
+    if (ask) {
+      const proceed = await ask(
+        t('Duplicating copies the whole conversation into a new one. Large conversations take a while to copy.'),
+        t('Duplicate this conversation?'),
+        { confirmText: t('Duplicate'), cancelText: t('Cancel') }
+      );
+      if (!proceed) return { handled: true };
     }
 
     try {

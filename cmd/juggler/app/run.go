@@ -213,6 +213,7 @@ func Run(cfg Config) int {
 	accounts.RegisterOps()
 	extconfig.UpgradeExaToWebSearch()
 	extconfig.UpgradeDuckDuckGoKey()
+	extconfig.AdoptLocalBrowserSearch()
 	if err := extconfig.RegisterOps(); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to register extension config: %v\n", err)
 		return 1
