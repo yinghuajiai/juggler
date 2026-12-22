@@ -337,12 +337,13 @@ class BrowserService:
         logger.info('starting the browser (profile: %s)', self.profile_dir)
         os.makedirs(self.profile_dir, exist_ok=True)
         self._pw = sync_playwright().start()
-        # Not headless=False: this must run at login without a window. The
-        # context is persistent either way, and the flags below are the ones
-        # that keep a headless Chromium from announcing itself.
+        # Headless, so this runs at login without a window, but the full
+        # browser rather than Playwright's headless shell: the shell is
+        # fingerprinted, and Bing answers it with a different query's results.
         self._context = self._pw.chromium.launch_persistent_context(
             self.profile_dir,
-            headless=True,
+            executable_path=_full_chromium_binary(self._pw),
+            headless=not headful,
             args=[
                 '--no-sandbox',
                 '--disable-dev-shm-usage',
@@ -443,6 +444,7 @@ class BrowserService:
             region=DEFAULT_REGION,
         )
         page = self.new_page(self)
+        _current_page.value = page
         try:
             page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT_MS)
             _settle(page)
@@ -475,8 +477,10 @@ class BrowserService:
             # to stop changing: a search page renders its shell first, and
             # reading between the two is what produced "no result blocks" on a
             # page that has ten of them a moment later.
-            results = []
-            seen = set()
+            # Read every block's words and links first, then resolve the
+            # redirects. Resolving one navigates the page, which invalidates
+            # the element handles the loop would still be holding.
+            blocks = []
             try:
                 page.wait_for_selector(spec['results'], timeout=6000, state='attached')
             except Exception:  # noqa: BLE001 - an empty page is a real answer
@@ -486,14 +490,23 @@ class BrowserService:
                     title_el = item.query_selector(spec['title'])
                     link_el = item.query_selector(spec['link'])
                     snip_el = item.query_selector(spec['snippet'])
-                    title_text = title_el.inner_text().strip() if title_el else ''
-                    href = link_el.get_attribute('href') if link_el else ''
-                    snippet = snip_el.inner_text().strip() if snip_el else ''
+                    # textContent, not innerText: a block the page has not
+                    # revealed yet (Bing keeps results visibility:hidden) has
+                    # no innerText at all, but its words are already there.
+                    blocks.append({
+                        'title': _element_text(title_el),
+                        'href': link_el.get_attribute('href') if link_el else '',
+                        'snippet': _element_text(snip_el),
+                    })
                 except Exception:  # noqa: BLE001 - one bad block is not the page
                     continue
-                if not title_text or not href:
+
+            results = []
+            seen = set()
+            for block in blocks:
+                if not block['title'] or not block['href']:
                     continue
-                href = self._absolute_href(page, href, engine)
+                href = self._absolute_href(page, block['href'], engine)
                 href = self._unwrap_search_link(href, engine)
                 if not href or not href.startswith('http'):
                     continue
@@ -501,9 +514,9 @@ class BrowserService:
                     continue
                 seen.add(href)
                 results.append({
-                    'title': title_text,
+                    'title': block['title'],
                     'url': href,
-                    'snippet': ' '.join(snippet.split()),
+                    'snippet': ' '.join(block['snippet'].split()),
                 })
                 if len(results) >= count:
                     break
@@ -512,8 +525,11 @@ class BrowserService:
             if not results:
                 # Distinguish a genuinely empty page from one we failed to
                 # read: the latter is a bug to fix, the former an answer.
-                text = (page.inner_text('body') or '')[:500].lower()
-                if 'no results' in text or '没有找到' in text or '未找到' in text:
+                text = _page_text(page)[:800].lower()
+                if any(marker in text for marker in (
+                    'no results', '没有找到', '未找到', '没有与此相关的结果',
+                    '找不到和您查询的', 'did not match any documents',
+                )):
                     return {'engine': engine, 'query': query, 'count': 0, 'results': []}
                 raise BrowserError(
                     f'{spec["name"]} returned a page with no result blocks; '
@@ -527,13 +543,13 @@ class BrowserService:
                 'needs_login': bool(spec.get('needs_login')) and not self._has_login(engine),
             }
         finally:
+            _current_page.value = None
             try:
                 page.close()
             except Exception:  # noqa: BLE001 - already gone
                 pass
 
-    @staticmethod
-    def _unwrap_search_link(href, engine):
+    def _unwrap_search_link(self, href, engine):
         """
         The destination behind an engine's redirect wrapper, when cheap.
 
@@ -556,7 +572,13 @@ class BrowserService:
         direct = (parse_qs(parsed.query).get('url') or [''])[0]
         if direct.startswith('http'):
             return direct
-        return _resolve_redirect(href, engine) or href
+        # Google's target is not in the URL at all: it is resolved server-side
+        # per session, so only following the link finds it. Done in the browser
+        # that holds the search's cookies, on the page already open.
+        resolved = _follow_redirect_in_page(engine, href)
+        if resolved:
+            return resolved
+        return href
 
     def _has_login(self, engine):
         try:
@@ -742,6 +764,51 @@ class BrowserService:
         }
 
 
+# The page a search is being read from, for the redirects that only resolve in
+# the browser that made the search. Set by the browser thread for one search.
+_current_page = threading.local()
+
+
+def _follow_redirect_in_page(engine, href):
+    """
+    Where an engine's redirect goes, asked of the page that holds the search.
+
+    Google's /goto links carry an opaque token resolved per session, so an
+    HTTP request cannot follow them; navigating the search's own page can, and
+    the cookies are already there. The page is put back on the results
+    afterwards so the next result is read from the list, not from whatever was
+    loaded in between.
+    """
+    page = getattr(_current_page, 'value', None)
+    if page is None:
+        return None
+    base = {'google': 'https://www.google.com'}.get(engine, '')
+    url = href if href.startswith('http') else base + href
+    if not url:
+        return None
+    before = page.url
+    resolved = None
+    try:
+        # Navigate away and read where it ended. A redirect may still be in
+        # flight at domcontentloaded, so the URL is read after a moment too.
+        page.goto(url, wait_until='domcontentloaded', timeout=8000)
+        page.wait_for_timeout(600)
+        resolved = page.url
+    except Exception:  # noqa: BLE001 - the wrapper is better than nothing
+        resolved = None
+    finally:
+        # The results list must be the page again before the next result is
+        # read from it; the browser thread means nothing else is using it.
+        try:
+            if before:
+                page.goto(before, wait_until='domcontentloaded', timeout=10000)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+    if not resolved or not resolved.startswith('http') or 'google.com/goto' in resolved:
+        return None
+    return resolved
+
+
 def _resolve_redirect(url, engine, timeout_ms=8000):
     """
     Where an engine's redirect URL actually goes, asked of a throwaway request.
@@ -796,6 +863,17 @@ def _settle(page, quiet_ms=400, limit_ms=6000):
             last = current
         page.wait_for_timeout(quiet_ms)
         waited += quiet_ms
+
+
+def _element_text(element):
+    """One element's words, whether or not the page has revealed it yet."""
+    if element is None:
+        return ''
+    try:
+        text = element.text_content() or ''
+    except Exception:  # noqa: BLE001 - the element went away
+        return ''
+    return ' '.join(text.split())
 
 
 def _page_text(page, limit=20000):
