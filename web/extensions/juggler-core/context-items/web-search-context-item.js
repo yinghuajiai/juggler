@@ -69,6 +69,9 @@ class WebSearchContextItem extends ContextItem {
   // day. Keyed by backend key (`<extension id>/<id>`); the value is the epoch
   // ms the rest ends.
   static REST_MS = 60000;
+
+  /** The engines a browser backend offers; anything else is refused early. */
+  static ENGINES = Object.freeze(['bing', 'google', 'baidu', 'duckduckgo', 'zhihu', 'weibo']);
   static MAX_REST_MS = 15 * 60000;
   /** @type {Map<string, number>} */
   static restingUntil = new Map();
@@ -99,7 +102,12 @@ class WebSearchContextItem extends ContextItem {
         },
         engine: {
           type: 'string',
-          description: markUntranslated('Which search engine to ask, when the service offers a choice (for example bing, google, baidu, duckduckgo); omit to use the default')
+          // A closed list, not free text: a typo is refused here rather than
+          // costing a request to the service. A backend that searches one
+          // service ignores it, so the list is every engine a browser backend
+          // may offer, not only the user's.
+          enum: WebSearchContextItem.ENGINES,
+          description: markUntranslated('Which search engine to ask, when the service offers a choice; omit to use the default')
         }
       },
       required: ['query']
@@ -225,6 +233,12 @@ class WebSearchContextItem extends ContextItem {
     }
     if (params.query.length < 2) {
       return { valid: false, error: 'Parameter "query" must be at least 2 characters' };
+    }
+    if (params.engine !== undefined && !WebSearchContextItem.ENGINES.includes(params.engine)) {
+      return {
+        valid: false,
+        error: `Parameter "engine" must be one of: ${WebSearchContextItem.ENGINES.join(', ')}`
+      };
     }
 
     return { valid: true, params: toolInput };

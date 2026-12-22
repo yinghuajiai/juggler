@@ -88,10 +88,12 @@ ENGINES = {
         'url': 'https://www.google.com/search?q={query}&hl={lang}',
         'login': 'https://accounts.google.com/',
         'needs_login': False,
-        'results': 'div.g, div[data-hveid]',
+        # A result is a block with an h3 link. div[data-hveid] also matches
+        # Google's AI overview and its panels, which carry no destination.
+        'results': 'div.MjjYud, div.g',
         'title': 'h3',
         'link': 'a[href]',
-        'snippet': 'div[data-sncf], div.VwiC3b, span.aCOpRe',
+        'snippet': 'div.VwiC3b, div[data-sncf], span.aCOpRe',
     },
     'bing': {
         'name': 'Bing',

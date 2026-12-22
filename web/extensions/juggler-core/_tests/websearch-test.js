@@ -172,6 +172,56 @@ function itemWith(session, conversation, entries) {
   return item;
 }
 
+/**
+ * The engine the model names reaches the backend, and a name outside the list
+ * is refused before any backend is asked — a typo should not cost a request.
+ * @param {any} session
+ * @param {any} conversation
+ * @returns {Promise<{passed: boolean, error?: string}>} Test result
+ */
+async function testEngineReachesTheBackend(session, conversation) {
+  try {
+    /** @type {any[]} */
+    const asked = [];
+    const backend = {
+      async search(/** @type {any} */ request) {
+        asked.push(request.engine);
+        return { results: HITS };
+      }
+    };
+    const item = itemWith(session, conversation, [{ id: 'b', name: 'B', backend }]);
+    await item.search('test query', undefined, undefined, 'baidu');
+    if (asked[0] !== 'baidu') {
+      throw new Error(`Expected the named engine to reach the backend, got ${JSON.stringify(asked)}`);
+    }
+    return { passed: true };
+  } catch (e) {
+    return { passed: false, error: /** @type {Error} */ (e).message };
+  }
+}
+
+/**
+ * An engine outside the list is refused, with the list in the message.
+ * @param {any} session
+ * @param {any} conversation
+ * @returns {Promise<{passed: boolean, error?: string}>} Test result
+ */
+async function testUnknownEngineIsRefused(session, conversation) {
+  try {
+    const item = itemWith(session, conversation, [
+      { id: 'b', name: 'B', backend: { async search() { return { results: HITS }; } } }
+    ]);
+    const outcome = await item.validate({ query: 'test query', engine: '百度' });
+    if (outcome.valid !== false) throw new Error('an unknown engine was accepted');
+    if (!String(outcome.error).includes('baidu')) {
+      throw new Error(`the refusal did not list the engines: ${outcome.error}`);
+    }
+    return { passed: true };
+  } catch (e) {
+    return { passed: false, error: /** @type {Error} */ (e).message };
+  }
+}
+
 const HITS = [
   { title: 'A', url: 'https://example.com/a', description: 'a' },
   { title: 'B', url: 'https://test.org/b', description: 'b' }
@@ -476,6 +526,8 @@ export async function runTests(_ctx) {
     { name: 'Unconfigured and failed backends fall through', fn: () => testUnconfiguredAndFailedFallThrough(session, conversation) },
     { name: 'Domain filters apply to every backend', fn: () => testDomainFiltersApplyToEveryBackend(session, conversation) },
     { name: 'Blocked backend rests across items', fn: () => testBlockedBackendRestsAcrossItems(session, conversation) },
+    { name: 'A named engine reaches the backend', fn: () => testEngineReachesTheBackend(session, conversation) },
+    { name: 'An unknown engine is refused', fn: () => testUnknownEngineIsRefused(session, conversation) },
     { name: 'Effective backend order', fn: () => testEffectiveOrder() },
     { name: 'Registry loads every backend', fn: () => testRegistryLoadsEveryBackend() },
     { name: 'Order keys name the providing extension', fn: () => testResolveByKey() }
@@ -496,5 +548,11 @@ export async function runTests(_ctx) {
     }
   }
 
+  if (failed > 0) {
+    // The lane decides pass or fail from what runTests returns, and a result
+    // object with failures in it has been read as a pass. Throwing settles the
+    // run with those failures, which is what a failing test must do.
+    throw new Error(`${failed} of ${tests.length} test(s) failed: ${errors.join('; ')}`);
+  }
   return { passed, failed, errors };
 }
